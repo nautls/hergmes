@@ -1,6 +1,12 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { Relay, type SubscriptionState } from "../src/index.ts";
+import {
+  Relay,
+  type Checkpoint,
+  type SubscriptionState,
+  type WireConfirmedBox,
+} from "../src/index.ts";
 import { FakeSocket } from "./fake-socket.ts";
+import { until } from "./sim.ts";
 
 const key = { address: "9fAddress" };
 const parameters = {
@@ -414,5 +420,132 @@ test("subscribe calls at once with the state, then on changes, never twice with 
   FakeSocket.last?.deliver(balance(11, 2));
   await task();
   expect(seen).toHaveLength(2);
+  relay.close();
+});
+
+/** A box of `key`'s, numbered `n`, included at `height`. */
+function confirmed(n: number, height: number): WireConfirmedBox {
+  return {
+    boxId: n.toString(16).padStart(64, "0"),
+    transactionId: (5000 + n).toString(16).padStart(64, "0"),
+    index: 0,
+    ergoTree: "0008cd",
+    creationHeight: 1,
+    value: "1000",
+    assets: [],
+    additionalRegisters: {},
+    inclusionHeight: height,
+  };
+}
+
+/** A checkpoint of `key` at block 10 with boxes 1 and 2, as stored and read back. */
+const saved = (): Checkpoint =>
+  JSON.parse(
+    JSON.stringify({ key, lastChange: at(10), boxes: [confirmed(1, 9), confirmed(2, 10)] }),
+  ) as Checkpoint;
+
+/** A `fetch` answering every snapshot read with box 7 at block 20, counting the reads. */
+function snapshots() {
+  const reads: string[] = [];
+  const fetch: typeof globalThis.fetch = (input) => {
+    reads.push((input as string | URL).toString());
+    return Promise.resolve(
+      Response.json({ asOf: at(20), items: [confirmed(7, 15)], nextCursor: null }),
+    );
+  };
+  return { reads, fetch };
+}
+
+const overlay = (height: number) => ({ type: "mempool", key, lastChange: at(height), pending: [] });
+
+test("a resumed subscription subscribes from its checkpoint, with no snapshot read", async () => {
+  const { reads, fetch } = snapshots();
+  const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+  // Read back as an app stores it, maybe absent.
+  const stored: string | null = JSON.stringify(saved());
+  const sub = relay.subscribe(key, {
+    resume: stored ? (JSON.parse(stored) as Checkpoint) : undefined,
+  });
+  expect(sub.state.phase).toBe("catching_up");
+  expect(sub.state.boxes?.confirmed).toHaveLength(2);
+  await task();
+  const socket = FakeSocket.last;
+  expect(socket?.sent).toEqual([{ op: "subscribe", key, from: at(10), id: 0 }]);
+  socket?.deliver({ type: "subscribed", id: 0, key }, overlay(10));
+  expect(sub.state.phase).toBe("live");
+  expect(reads).toEqual([]);
+  relay.close();
+});
+
+test.each(["outside_window", "not_tracked"])(
+  "a resume the relay can't replay (%s) reads a snapshot and goes live with its boxes",
+  async (reason) => {
+    const { reads, fetch } = snapshots();
+    const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+    const sub = relay.subscribe(key, { resume: saved() });
+    await task();
+    const socket = FakeSocket.last;
+    socket?.deliver({ type: "resync_required", id: 0, key, reason });
+    expect(sub.state.phase).toBe("snapshot");
+    await until(() => sub.state.phase === "catching_up", "the snapshot read");
+    expect(reads).toHaveLength(1);
+    expect(socket?.sent.at(-1)).toEqual({ op: "subscribe", key, from: at(20), id: 1 });
+    socket?.deliver({ type: "subscribed", id: 1, key }, overlay(15));
+    expect(sub.state.phase).toBe("live");
+    expect(sub.state.boxes?.confirmed.map((b) => b.inclusionHeight)).toEqual([15]);
+    relay.close();
+  },
+);
+
+test("another key's checkpoint is dropped for a snapshot", async () => {
+  const { reads, fetch } = snapshots();
+  const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+  const sub = relay.subscribe(key, { resume: { ...saved(), key: { address: "9fOther" } } });
+  expect(sub.state).toMatchObject({ phase: "snapshot", boxes: undefined });
+  await until(() => sub.state.phase === "catching_up", "the snapshot read");
+  expect(reads).toHaveLength(1);
+  expect(FakeSocket.last?.sent).toEqual([{ op: "subscribe", key, from: at(20), id: 0 }]);
+  relay.close();
+});
+
+test("a second hold on a key ignores its checkpoint and shares the key's state", async () => {
+  const { reads, fetch } = snapshots();
+  const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+  const first = relay.subscribe(key);
+  await until(() => first.state.phase === "catching_up", "the snapshot read");
+  const second = relay.subscribe(key, { resume: saved() });
+  expect(second.state).toBe(first.state);
+  expect(second.state.boxes).toBeUndefined();
+  await task();
+  expect(reads).toHaveLength(1);
+  expect(FakeSocket.last?.sent).toEqual([{ op: "subscribe", key, from: at(20), id: 0 }]);
+  relay.close();
+});
+
+test("a subscribe after a refusal for good resumes from its checkpoint", async () => {
+  const { reads, fetch } = snapshots();
+  const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+  const sub = relay.subscribe(key, { resume: saved() });
+  await task();
+  const socket = FakeSocket.last;
+  socket?.deliver({ type: "rejected", id: 0, key, reason: "too_many_subscriptions" });
+  expect(sub.state).toMatchObject({ phase: "rejected", boxes: undefined });
+  relay.subscribe(key, { resume: saved() });
+  expect(sub.state.phase).toBe("catching_up");
+  expect(socket?.sent.at(-1)).toEqual({ op: "subscribe", key, from: at(10), id: 1 });
+  await task();
+  expect(reads).toEqual([]);
+  relay.close();
+});
+
+test("a box hold replacing a balance-only one resumes from its checkpoint", async () => {
+  const { reads, fetch } = snapshots();
+  const relay = new Relay("http://relay", { WebSocket: Socket, fetch });
+  const { sub, socket } = await liveBalance(relay);
+  relay.subscribe(key, { resume: saved() });
+  expect(sub.state).toMatchObject({ phase: "catching_up", balance: { asOf: at(10) } });
+  expect(socket.sent.at(-1)).toEqual({ op: "subscribe", key, from: at(10), id: 1 });
+  await task();
+  expect(reads).toEqual([]);
   relay.close();
 });

@@ -74,6 +74,60 @@ answers a function that removes the listener.
 Several holds on one key share its subscription, so components can each open their own. A box
 hold replaces a balance-only subscription; the key is unsubscribed when its last hold closes.
 
+#### Resuming from a checkpoint
+
+A page that lives for seconds, like an extension's popup, would read every key's whole snapshot
+each time it opens. Instead it can save a checkpoint of each box subscription and start the next
+page's subscription from it, and the relay replays only the blocks that changed the key since:
+
+```ts
+import { checkpoint, type Checkpoint } from "@hergmes/sdk";
+
+const name = `checkpoint:${template}`;
+const saved = localStorage.getItem(name);
+const pools = relay.subscribe(
+  { template },
+  { resume: saved ? (JSON.parse(saved) as Checkpoint) : undefined },
+);
+let savedAt: string | undefined;
+pools.subscribe((state) => {
+  const cp = checkpoint(state);
+  if (!cp || cp.lastChange.headerId === savedAt) return;
+  savedAt = cp.lastChange.headerId;
+  localStorage.setItem(name, JSON.stringify(cp));
+});
+```
+
+- **What to save.** `checkpoint(state)` is the key, its confirmed boxes and `lastChange`, the
+  block they are at. It is plain JSON, with amounts as strings. The mempool's overlay is left
+  out: it is stale by the time the checkpoint is used, and the relay sends the current one as
+  the subscription catches up. A balance-only subscription has no checkpoint.
+- **When to save it.** Save it when the state changes while `live`. Outside `live` there is no
+  checkpoint (`undefined`), since the boxes may not be the key's then. Only a new `lastChange`
+  changes it, so the example skips mempool and balance changes. Saving at every change keeps
+  the replay short; saving less often only replays more.
+- **What `resume` does.** It works for every key that follows boxes: token, template, and an
+  address with `boxes` left on. The subscription starts at `catching_up` with no snapshot read,
+  and the checkpoint's boxes are `state.boxes` at once, to show as stale until `live`.
+- **When the relay can't replay.** The relay keeps the blocks of its window (`window_blocks`,
+  720 by default, about a day). It forgets a key nobody has held for its grace period
+  (`grace_secs`, an hour by default).
+  - A checkpoint of any age resumes while the relay still tracks the key, as long as the key's
+    changes since are all in the window. A key that hasn't changed since needs no replay at all.
+  - Otherwise the relay answers `resync_required`, and the subscription reads a snapshot as it
+    would have without `resume`. That happens when the key changed before the window
+    (`outside_window`) or was forgotten meanwhile (`not_tracked`).
+  - For a key no other client holds, the grace period is the limit that usually counts: a popup
+    closed for more than an hour starts from a snapshot.
+- **When the checkpoint is wrong.** A checkpoint of another key, or one that is malformed, is
+  dropped for a snapshot and its boxes are never shown. So is one whose boxes a replayed
+  message doesn't fit. Within those checks the boxes are trusted as saved: the relay has no
+  way to confirm them. A checkpoint missing a box, with the key unchanged since, goes `live`
+  without that box until a block touches it. Save checkpoints whole, as `checkpoint` returns
+  them. A key the relay refuses for good shows no checkpoint boxes.
+- **If the key is already held.** `resume` is ignored when this `Relay` already follows the key
+  with boxes: the new hold shares that state.
+
 `relay.tip` is the relay's tip, the block every box and balance it serves is at, and
 `relay.onTip(listener)` sees each new one. `parameters` are the chain's parameters, for
 building txs, which come with the tip and stay current with it.

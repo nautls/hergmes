@@ -4,6 +4,7 @@ import {
   KeyMachine,
   failure,
   type Action,
+  type Checkpoint,
   type MachineContext,
   type Resync,
   type SubscriptionState,
@@ -29,11 +30,27 @@ export interface RelayOptions extends RestOptions {
   backoff?: { firstMs?: number; maxMs?: number };
 }
 
+/** How to start following a key's boxes. */
+export interface ResumeOptions {
+  /**
+   * A checkpoint of the key saved earlier (`checkpoint(state)`), to start from rather than from
+   * a snapshot: its boxes are `state.boxes` at once, stale until `live`, and the relay replays
+   * only the blocks that changed the key since. A checkpoint of any age resumes while the relay
+   * tracks the key, if the key's changes since are still in the relay's window (none at all
+   * is fine). Otherwise, or if the checkpoint is not the key's, is malformed or does not fit
+   * what is replayed, it is dropped for a snapshot. Within those checks its boxes are trusted
+   * as saved: the relay can't confirm them, so it is to be stored whole. Ignored when the key
+   * is already followed in this relay: the new hold shares that state.
+   */
+  resume?: Checkpoint | undefined;
+}
+
 /** How to follow an address. Token and template keys have no balance, so they always follow boxes. */
-export interface SubscribeOptions {
+export interface SubscribeOptions extends ResumeOptions {
   /**
    * Follow the key's boxes: its confirmed set, the mempool's overlay and what is spendable
-   * now. `false` follows only the balance, which needs no snapshot. Defaults to `true`.
+   * now. `false` follows only the balance, which needs no snapshot, and ignores `resume`.
+   * Defaults to `true`.
    */
   boxes?: boolean;
 }
@@ -146,16 +163,16 @@ export class Relay {
     return () => this.#tipListeners.delete(listener);
   }
 
-  /** Holds `key`. Only an address has a choice in what to follow, so only it takes options. */
+  /** Holds `key`. Only an address has a choice in what to follow, so only it takes `boxes`. */
   subscribe(key: { address: string }, options?: SubscribeOptions): Subscription;
-  subscribe(key: Key): Subscription;
+  subscribe(key: Key, options?: ResumeOptions): Subscription;
   subscribe(key: Key, options: SubscribeOptions = {}): Subscription {
     const boxes = !("address" in key) || options.boxes !== false;
     const name = keyName(key);
     let entry = this.#entries.get(name);
 
     if (!entry) {
-      const machine = this.#machine(key, boxes);
+      const machine = this.#machine(key, boxes, undefined, options.resume);
       entry = {
         machine,
         holds: 0,
@@ -169,13 +186,14 @@ export class Relay {
       this.#change(created, () => created.machine.start());
     } else if (entry.machine.state.phase === "rejected" || (boxes && !entry.machine.boxes)) {
       // A subscription the relay refused for good starts again; a box subscription replaces a
-      // balance-only one, since it carries the balance too. A dropped socket needs nothing: the
-      // reconnect resumes the key.
+      // balance-only one, since it carries the balance too. Either may resume, as no live boxes
+      // are held to share. A dropped socket needs nothing: the reconnect resumes the key.
       const replaced = entry;
       const following = boxes || replaced.machine.boxes;
+      const resume = options.resume;
       forget(replaced);
       this.#change(replaced, () => {
-        replaced.machine = this.#machine(key, following, replaced.machine.state);
+        replaced.machine = this.#machine(key, following, replaced.machine.state, resume);
         return replaced.machine.start();
       });
     }
@@ -243,8 +261,13 @@ export class Relay {
     this.#entries.clear();
   }
 
-  #machine(key: Key, boxes: boolean, previous?: SubscriptionState): KeyMachine {
-    return new KeyMachine(key, boxes, this.#context, this.#online(), previous);
+  #machine(
+    key: Key,
+    boxes: boolean,
+    previous?: SubscriptionState,
+    resume?: Checkpoint,
+  ): KeyMachine {
+    return new KeyMachine(key, boxes, this.#context, this.#online(), previous, resume);
   }
 
   /** Whether a subscribe can go out now: the socket is open or opening, or may be opened. */

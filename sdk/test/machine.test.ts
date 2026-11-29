@@ -1,5 +1,11 @@
 import { describe, expect, test } from "vitest";
-import { KeyMachine, type Action, type Resync } from "../src/machine.ts";
+import {
+  KeyMachine,
+  checkpoint,
+  type Action,
+  type Checkpoint,
+  type Resync,
+} from "../src/machine.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { BlockRef, Key, PoolBox, WireConfirmedBox } from "../src/index.ts";
 
@@ -56,7 +62,7 @@ const balance = (at: BlockRef, nanoErgs: number, pending = 0, lastChange = at): 
 });
 
 /** A machine with its ids and resyncs recorded; the n-th backoff is n + 1 seconds. */
-function machine(boxes = true, online = true) {
+function machine(boxes = true, online = true, resume?: Checkpoint) {
   let id = 0;
   const resyncs: Resync[] = [];
   const m = new KeyMachine(
@@ -68,6 +74,8 @@ function machine(boxes = true, online = true) {
       backoff: (attempt) => (attempt + 1) * 1000,
     },
     online,
+    undefined,
+    resume,
   );
   return { m, resyncs };
 }
@@ -492,5 +500,172 @@ describe("a failure for now", () => {
     const sub = subscribeOf(m.connected());
     const again = retryOf(m.receive({ type: "rejected", id: sub.id, key, reason: "node_error" }));
     expect(again.ms).toBe(1000);
+  });
+});
+
+describe("resuming from a checkpoint", () => {
+  /** The checkpoint of {@link live}'s view, as stored and read back. */
+  function saved(): Checkpoint {
+    const cp = checkpoint(live().m.state);
+    if (!cp) throw new Error("no checkpoint of a live view");
+    return JSON.parse(JSON.stringify(cp)) as Checkpoint;
+  }
+
+  test("is taken of a live box view only, amounts as strings", () => {
+    const { m } = machine();
+    expect(checkpoint(m.state)).toBeUndefined();
+    expect(saved()).toEqual({
+      key,
+      lastChange: block(10),
+      boxes: [confirmed(1, 9), confirmed(2, 10)],
+    });
+    const { m: balanceOnly } = machine(false);
+    balanceOnly.start();
+    balanceOnly.receive({ type: "subscribed", id: 0, key });
+    balanceOnly.receive(balance(block(10), 1));
+    expect(balanceOnly.state.phase).toBe("live");
+    expect(checkpoint(balanceOnly.state)).toBeUndefined();
+  });
+
+  test("subscribes from its last change with no snapshot, showing its boxes meanwhile", () => {
+    const { m, resyncs } = machine(true, true, saved());
+    const sub = subscribeOf(m.start());
+    expect(sub).toEqual({ op: "subscribe", key, from: block(10), id: 0 });
+    expect(m.state.phase).toBe("catching_up");
+    expect(m.state.boxes?.lastChange).toEqual(block(10));
+    expect(m.state.boxes?.confirmed.map((b) => [b.boxId, b.value])).toEqual([
+      [hex(1), 1000n],
+      [hex(2), 1000n],
+    ]);
+    expect(m.state.boxes?.spendable).toEqual(m.state.boxes?.confirmed);
+    expect(m.state.boxes?.pending).toEqual([]);
+
+    m.receive({ type: "subscribed", id: 0, key });
+    m.receive(delta("block", 12, [confirmed(3, 12)], [1], block(10)));
+    // The replay is not shown until it ends.
+    expect(m.state.boxes?.lastChange).toEqual(block(10));
+    m.receive(mempool(12, [["tx", [box(4)], [2]]]));
+    expect(m.state.phase).toBe("live");
+    expect(m.state.boxes?.lastChange).toEqual(block(12));
+    expect(m.state.boxes?.confirmed.map((b) => b.boxId)).toEqual([hex(2), hex(3)]);
+    expect(m.state.boxes?.spendable.map((b) => b.boxId)).toEqual([hex(3), hex(4)]);
+    expect(resyncs).toEqual([]);
+  });
+
+  test("goes live at once when the key did not change since", () => {
+    const { m, resyncs } = machine(true, true, saved());
+    m.start();
+    m.receive({ type: "subscribed", id: 0, key });
+    m.receive(mempool(10));
+    expect(m.state.phase).toBe("live");
+    expect(m.state.boxes?.confirmed.map((b) => b.boxId)).toEqual([hex(1), hex(2)]);
+    expect(resyncs).toEqual([]);
+  });
+
+  test.each(["outside_window", "not_tracked", "fork_beyond_window"])(
+    "falls back to a snapshot on resync_required (%s)",
+    (reason) => {
+      const { m, resyncs } = machine(true, true, saved());
+      m.start();
+      const generation = snapshotOf(m.receive({ type: "resync_required", id: 0, key, reason }));
+      expect(resyncs).toEqual([{ key, by: "relay", reason }]);
+      const sub = subscribeOf(m.snapshotLoaded(generation, block(20), [confirmed(7, 15)]));
+      expect(sub.from).toEqual(block(20));
+      m.receive({ type: "subscribed", id: sub.id, key });
+      m.receive(mempool(15));
+      expect(m.state.phase).toBe("live");
+      expect(m.state.boxes?.confirmed.map((b) => b.boxId)).toEqual([hex(7)]);
+    },
+  );
+
+  test("falls back to a snapshot when the replay spends a box the checkpoint lacks", () => {
+    const cp = saved();
+    cp.boxes = cp.boxes.filter((b) => b.boxId !== hex(2));
+    const { m, resyncs } = machine(true, true, cp);
+    m.start();
+    m.receive({ type: "subscribed", id: 0, key });
+    snapshotOf(m.receive(delta("block", 11, [], [2], block(10))));
+    expect(resyncs).toEqual([{ key, by: "sdk", reason: "spends_unknown_box" }]);
+    expect(m.state.phase).toBe("snapshot");
+  });
+
+  test.each<[string, (cp: Checkpoint) => unknown]>([
+    ["another key's", (cp) => ({ ...cp, key: { address: "9fOther" } })],
+    ["another kind of key's", (cp) => ({ ...cp, key: { tokenId: "9fAddress" } })],
+    ["no key's", (cp) => ({ ...cp, key: undefined })],
+    ["a box above its last change", (cp) => ({ ...cp, boxes: [confirmed(3, 11)] })],
+    ["a box twice", (cp) => ({ ...cp, boxes: [...cp.boxes, cp.boxes[0]] })],
+    [
+      "an amount that is no integer",
+      (cp) => ({ ...cp, boxes: [{ ...cp.boxes[0], value: "1.5" }] }),
+    ],
+    ["no last change", (cp) => ({ ...cp, lastChange: undefined })],
+    ["no boxes", (cp) => ({ ...cp, boxes: undefined })],
+    // A `from` the relay can't read would close the socket, every key's, at each reconnect.
+    [
+      "a header id that is no id",
+      (cp) => ({ ...cp, lastChange: { ...cp.lastChange, headerId: "x" } }),
+    ],
+    ["a negative height", (cp) => ({ ...cp, lastChange: { ...cp.lastChange, height: -1 } })],
+    ["a height past a u32", (cp) => ({ ...cp, lastChange: { ...cp.lastChange, height: 2 ** 32 } })],
+    ["a box id that is no id", (cp) => ({ ...cp, boxes: [{ ...cp.boxes[0], boxId: "b" }] })],
+    // A number may have lost digits before it was read.
+    ["an amount as a number", (cp) => ({ ...cp, boxes: [{ ...cp.boxes[0], value: 1000 }] })],
+    [
+      "a token amount as a number",
+      (cp) => ({
+        ...cp,
+        boxes: [{ ...cp.boxes[0], assets: [{ tokenId: hex(77), amount: 2 ** 53 + 1 }] }],
+      }),
+    ],
+    ["text", () => "checkpoint"],
+  ])("drops %s checkpoint for a snapshot, never showing its boxes", (_, corrupt) => {
+    const { m, resyncs } = machine(true, true, corrupt(saved()) as Checkpoint);
+    snapshotOf(m.start());
+    expect(resyncs).toEqual([{ key, by: "sdk", reason: "unusable_checkpoint" }]);
+    expect(m.state).toMatchObject({ phase: "snapshot", boxes: undefined });
+  });
+
+  test("is used once: a start after a refusal for now reads a snapshot", () => {
+    const { m } = machine(true, true, saved());
+    m.start();
+    const refused = m.receive({ type: "rejected", id: 0, key, reason: "not_ready", retryAfter: 1 });
+    const [retry] = refused;
+    if (retry?.kind !== "retry") throw new Error("no retry");
+    snapshotOf(m.retry(retry.generation));
+  });
+
+  test("a refusal for good shows none of its boxes, which the relay never confirmed", () => {
+    const { m } = machine(true, true, saved());
+    m.start();
+    m.receive({ type: "rejected", id: 0, key, reason: "key_not_allowed" });
+    expect(m.state).toMatchObject({ phase: "rejected", boxes: undefined });
+  });
+
+  test("a refusal for good once live keeps the live boxes", () => {
+    const { m } = machine(true, true, saved());
+    m.start();
+    m.receive({ type: "subscribed", id: 0, key });
+    m.receive(mempool(10));
+    const generation = snapshotOf(
+      m.receive({ type: "resync_required", key, reason: "fork_beyond_window" }),
+    );
+    m.snapshotFailed(generation, { code: "key_not_allowed", message: "no", status: 403 });
+    expect(m.state.phase).toBe("rejected");
+    expect(m.state.boxes?.confirmed).toHaveLength(2);
+  });
+
+  test("started offline, subscribes from it once the socket opens", () => {
+    const { m } = machine(true, false, saved());
+    expect(m.start()).toEqual([]);
+    expect(m.state.phase).toBe("disconnected");
+    expect(m.state.boxes?.lastChange).toEqual(block(10));
+    expect(subscribeOf(m.connected()).from).toEqual(block(10));
+  });
+
+  test("a balance-only subscription ignores it", () => {
+    const { m } = machine(false, true, saved());
+    expect(subscribeOf(m.start()).from).toBeUndefined();
+    expect(m.state.boxes).toBeUndefined();
   });
 });

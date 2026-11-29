@@ -4,6 +4,7 @@ export type {
   Assets,
   Balance,
   BoxView,
+  Checkpoint,
   ConfirmedBox,
   PendingTx,
   Phase,
@@ -19,7 +20,14 @@ export type {
   Spend,
   WirePendingTx,
 } from "./protocol.ts";
-export { Relay, type RelayOptions, type SubscribeOptions, type Subscription } from "./relay.ts";
+export { checkpoint } from "./machine.ts";
+export {
+  Relay,
+  type RelayOptions,
+  type ResumeOptions,
+  type SubscribeOptions,
+  type Subscription,
+} from "./relay.ts";
 export {
   RestClient,
   type HeadersOptions,
