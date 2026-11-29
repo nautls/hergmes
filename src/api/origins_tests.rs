@@ -163,6 +163,15 @@ fn an_entry_a_browser_never_sends_is_refused() {
         "http://localhost:*/",
         "http://*.localhost:*",
         "http://localhost:**",
+        "http://]",
+        "http://]:*",
+        "http://[",
+        "http://[]",
+        "http://[::1",
+        "http://[::1]x",
+        "http://[::1]x:8080",
+        "http://[not-ipv6]",
+        "http://[::1]]:8080",
     ] {
         let reason = refused(entry);
         assert!(reason.starts_with(&format!("{entry:?}")), "{entry}: {reason}");

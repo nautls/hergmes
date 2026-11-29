@@ -90,8 +90,12 @@ impl OriginPolicy {
                 Some((host, port)) if !rest.ends_with(']') => (host, Some(port)),
                 _ => (rest, None),
             };
-            let bracketed = host.starts_with('[') && host.ends_with(']');
-            if host.is_empty() || (host.contains(':') && !bracketed) {
+            // Brackets and a `:` in a host only ever enclose an IPv6 address.
+            let ipv6 = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+            if host.is_empty() || (host.contains([':', '[', ']']) && !ipv6) {
                 return Err(fail("not a host"));
             }
             if wildcard_port {
