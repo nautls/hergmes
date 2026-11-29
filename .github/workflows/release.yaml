@@ -21,8 +21,8 @@ jobs:
                     - target: aarch64-unknown-linux-gnu
                       runner: ubuntu-24.04-arm
         steps:
-            - uses: actions/checkout@v5
-            - uses: actions-rust-lang/setup-rust-toolchain@v1
+            - uses: actions/checkout@v7
+            - uses: actions-rust-lang/setup-rust-toolchain@v2
 
             # The tag names the version the binary reports, so the two must agree.
             - name: Check version
