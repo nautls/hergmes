@@ -32,12 +32,15 @@ pub enum OriginPolicy {
         /// Schemes admitted whole, from `scheme://*`: an extension's origin has a host that
         /// is its id, which Firefox and Safari draw at random for each install.
         schemes: Vec<String>,
+        /// `scheme://host`, from `scheme://host:*`: the host on any port, or none. A local dev
+        /// server's port changes from project to project and run to run.
+        any_port: Vec<String>,
     },
 }
 
 impl OriginPolicy {
-    /// Reads the entries of `allow_origins`: `*` alone, or any of `scheme://*` and exact
-    /// origins. An entry a browser would never send is refused, so a typo is seen at startup
+    /// Reads the entries of `allow_origins`: `*` alone, or any of `scheme://*`,
+    /// `scheme://host:*` and exact origins. An entry a browser would never send is refused, so a typo is seen at startup
     /// rather than as refused pages.
     pub fn parse(entries: &[String]) -> Result<Self, String> {
         if entries.iter().any(|e| e == "*") {
@@ -46,12 +49,14 @@ impl OriginPolicy {
                 _ => Err("\"*\" allows every origin, so it is listed alone".to_owned()),
             };
         }
-        let (mut exact, mut schemes) = (Vec::new(), Vec::new());
+        let (mut exact, mut schemes, mut any_port) = (Vec::new(), Vec::new(), Vec::new());
         for entry in entries {
             let fail = |reason: &str| format!("{entry:?}: {reason}");
             let lower = entry.to_ascii_lowercase();
             let Some((scheme, rest)) = lower.split_once("://") else {
-                return Err(fail("an origin is scheme://host[:port], or scheme://* for a scheme"));
+                return Err(fail(
+                    "an origin is scheme://host[:port], scheme://host:* or scheme://* for a scheme",
+                ));
             };
             let scheme_ok = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
                 && scheme
@@ -64,9 +69,14 @@ impl OriginPolicy {
                 schemes.push(scheme.to_owned());
                 continue;
             }
+            let (rest, wildcard_port) = match rest.strip_suffix(":*") {
+                Some(host) => (host, true),
+                None => (rest, false),
+            };
             if rest.is_empty() || rest.contains(['/', '*', '?', '#', '@']) {
                 return Err(fail(
-                    "an origin has no path, no trailing slash and no wildcard but scheme://*",
+                    "an origin has no path, no trailing slash and no wildcard but scheme://* \
+                     and scheme://host:*",
                 ));
             }
             if rest.chars().any(char::is_whitespace) {
@@ -83,6 +93,13 @@ impl OriginPolicy {
             let bracketed = host.starts_with('[') && host.ends_with(']');
             if host.is_empty() || (host.contains(':') && !bracketed) {
                 return Err(fail("not a host"));
+            }
+            if wildcard_port {
+                if port.is_some() {
+                    return Err(fail("not a host"));
+                }
+                any_port.push(format!("{scheme}://{host}"));
+                continue;
             }
             if let Some(port) = port {
                 // Browsers write a port as a plain number, and leave the scheme's default out,
@@ -102,13 +119,13 @@ impl OriginPolicy {
             }
             exact.push(lower);
         }
-        Ok(Self::Listed { exact, schemes })
+        Ok(Self::Listed { exact, schemes, any_port })
     }
 
     /// Whether a request with this `Origin` header, or none, is admitted. Origins are compared
     /// without case, as their scheme and host are.
     pub fn admits(&self, origin: Option<&[u8]>) -> bool {
-        let Self::Listed { exact, schemes } = self else { return true };
+        let Self::Listed { exact, schemes, any_port } = self else { return true };
         let Some(origin) = origin else { return true };
         let Ok(origin) = std::str::from_utf8(origin) else { return false };
         exact.iter().any(|entry| entry.eq_ignore_ascii_case(origin))
@@ -117,6 +134,15 @@ impl OriginPolicy {
                     .split_once("://")
                     .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
             })
+            || any_port.iter().any(|entry| {
+                let Some(head) = origin.get(..entry.len()) else { return false };
+                let tail = &origin[entry.len()..];
+                head.eq_ignore_ascii_case(entry)
+                    && (tail.is_empty()
+                        || tail.strip_prefix(':').is_some_and(|port| {
+                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        }))
+            })
     }
 }
 
@@ -124,8 +150,9 @@ impl fmt::Display for OriginPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Any => write!(f, "any"),
-            Self::Listed { exact, schemes } => {
+            Self::Listed { exact, schemes, any_port } => {
                 let mut entries: Vec<String> = schemes.iter().map(|s| format!("{s}://*")).collect();
+                entries.extend(any_port.iter().map(|h| format!("{h}:*")));
                 entries.extend(exact.iter().cloned());
                 entries.push("no Origin".to_owned());
                 write!(f, "{}", entries.join(", "))

@@ -502,12 +502,13 @@ fn allow_origins_lists_schemes_and_exact_origins() {
         OriginPolicy::Listed {
             exact: vec!["https://wallet.example".to_owned()],
             schemes: vec!["chrome-extension".to_owned()],
+            any_port: vec![],
         }
     );
     assert_eq!(config("allow_origins = [\"*\"]").unwrap().allow_origins, OriginPolicy::Any);
     assert_eq!(
         config("allow_origins = []").unwrap().allow_origins,
-        OriginPolicy::Listed { exact: vec![], schemes: vec![] },
+        OriginPolicy::Listed { exact: vec![], schemes: vec![], any_port: vec![] },
         "browsers refused, requests without an Origin served"
     );
 }

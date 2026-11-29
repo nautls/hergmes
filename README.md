@@ -62,7 +62,7 @@ in, or pass `--config <path>`. An unknown key stops the relay at startup.
 | `node_url`                         |                | URL of an indexed Ergo node (required)                                |
 | `listen_addr`                      | 127.0.0.1:8080 | Address of the REST API and the WebSocket                             |
 | `metrics_addr`                     | none           | Address of the Prometheus `/metrics` endpoint                         |
-| `allow_origins`                    | `["*"]`        | Browser origins allowed, exact or `"scheme://*"`                      |
+| `allow_origins`                    | `["*"]`        | Browser origins allowed: exact, `"scheme://host:*"` or `"scheme://*"` |
 | `track_addresses`                  | `[]`           | Addresses always tracked                                              |
 | `track_tokens`                     | `[]`           | Token ids always tracked                                              |
 | `track_templates`                  | `[]`           | Templates (hex) always tracked                                        |
