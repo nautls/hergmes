@@ -15,7 +15,7 @@
 
 import { ensureUTxOBigInt, type Box } from "@fleet-sdk/common";
 import { RelayError } from "./error.ts";
-import type { ClientMessage, ServerMessage } from "./protocol.ts";
+import { keyName, type ClientMessage, type ServerMessage } from "./protocol.ts";
 import type {
   Assets as WireAssets,
   BlockRef,
@@ -100,6 +100,40 @@ export interface SubscriptionState {
   error: SubscriptionError | undefined;
 }
 
+/**
+ * A box subscription's confirmed state, saved to start a later subscription to the key from
+ * (`subscribe(key, { resume })`) rather than from a snapshot: the key, its boxes, and the block
+ * of its last change they are at. JSON, amounts as strings, so it can be stored as it is. The
+ * mempool's overlay is left out: it is stale by the time the checkpoint is used, and the relay
+ * sends the current one when the subscription catches up.
+ */
+export interface Checkpoint {
+  key: Key;
+  lastChange: BlockRef;
+  /** In `(inclusionHeight, boxId)` order. */
+  boxes: WireConfirmedBox[];
+}
+
+/**
+ * A checkpoint of a live box subscription's state; `undefined` outside `live`, when its boxes
+ * may not be the key's, and for a balance-only subscription, which has no boxes.
+ */
+export function checkpoint(state: SubscriptionState): Checkpoint | undefined {
+  if (state.phase !== "live" || !state.boxes) return undefined;
+  return {
+    key: state.key,
+    lastChange: {
+      height: state.boxes.lastChange.height,
+      headerId: state.boxes.lastChange.headerId,
+    },
+    boxes: state.boxes.confirmed.map((box) => ({
+      ...box,
+      value: box.value.toString(),
+      assets: box.assets.map((t) => ({ tokenId: t.tokenId, amount: t.amount.toString() })),
+    })),
+  };
+}
+
 /** What the machine asks of its driver. */
 export type Action =
   | { kind: "send"; message: ClientMessage }
@@ -161,8 +195,9 @@ export function failure(e: unknown): SubscriptionError {
 
 /**
  * Why the machine took a new snapshot, for diagnostics: the relay asked (`resync_required`, or
- * an expired cursor), or the SDK found a message its view can't take, which only a lost or
- * corrupted message, or a bug, causes.
+ * an expired cursor), or the SDK found a message its view can't take, or a checkpoint it can't
+ * resume from, which only a lost or corrupted message, a checkpoint of another key or not
+ * saved as it was taken, or a bug, causes.
  */
 export interface Resync {
   key: Key;
@@ -206,11 +241,16 @@ export class KeyMachine {
   #attempt = 0;
   /** Ended for good: nothing resumes it. */
   #ended = false;
+  /** The checkpoint the first start resumes from, until it is used. */
+  #resume: Checkpoint | undefined;
+  /** Whether `state.boxes` are a checkpoint's, which the relay never confirmed. */
+  #unconfirmed = false;
 
   /**
    * `online` says whether the socket is open or opening. `previous` is the state of the
    * subscription this one replaces, if any: its last boxes and balance stay visible until this
-   * one has its own, as while recovering.
+   * one has its own, as while recovering. A box subscription given `resume` starts from it
+   * rather than from a snapshot.
    */
   constructor(
     key: Key,
@@ -218,11 +258,13 @@ export class KeyMachine {
     context: MachineContext,
     online = true,
     previous?: SubscriptionState,
+    resume?: Checkpoint,
   ) {
     this.key = key;
     this.boxes = boxes;
     this.#context = context;
     this.#online = online;
+    this.#resume = boxes ? resume : undefined;
     const phase = boxes ? "snapshot" : "catching_up";
     const view = boxes ? previous?.boxes : undefined;
     const balance = previous?.balance;
@@ -233,9 +275,16 @@ export class KeyMachine {
     return this.#state;
   }
 
-  /** The first actions: a snapshot, or a balance-only subscribe. */
+  /**
+   * The first actions: a subscribe from the checkpoint given, a snapshot, or a balance-only
+   * subscribe.
+   */
   start(): Action[] {
-    return this.boxes ? this.#snapshot() : this.#subscribe(undefined);
+    if (!this.boxes) return this.#subscribe(undefined);
+    const resume = this.#resume;
+    // Used once: a later start, after a refusal or a resync, reads a snapshot.
+    this.#resume = undefined;
+    return resume ? this.#resumeFrom(resume) : this.#snapshot();
   }
 
   /** A retry's wait ended. Stale generations are ignored. */
@@ -354,6 +403,39 @@ export class KeyMachine {
     return [...this.end(), { kind: "send", message: { op: "unsubscribe", key: this.key } }];
   }
 
+  /**
+   * Seeds the view with a checkpoint's boxes, shown at once as stale, and subscribes from its
+   * last change. One that is not the key's, or not a view (as one changed in storage may not
+   * be), is dropped for a snapshot, and its boxes are never shown.
+   */
+  #resumeFrom(resume: Checkpoint): Action[] {
+    let seeded: { last: BlockRef; boxes: Map<string, ConfirmedBox> } | undefined;
+    try {
+      seeded = seed(this.key, resume);
+    } catch {
+      seeded = undefined;
+    }
+    if (!seeded) {
+      this.#context.onResync({ key: this.key, by: "sdk", reason: "unusable_checkpoint" });
+      return this.#snapshot();
+    }
+    const confirmed = [...seeded.boxes.values()].sort(keysetOrder);
+    this.#working = {
+      last: undefined,
+      knownAt: seeded.last,
+      boxes: seeded.boxes,
+      pending: [],
+      confirmed,
+      spendable: undefined,
+    };
+    const view: BoxView = { lastChange: seeded.last, confirmed, pending: [], spendable: confirmed };
+    this.#set({ boxes: Object.freeze(view) });
+    this.#unconfirmed = true;
+    // As after a reconnect: the replay names the last change again, or one below it once the
+    // key was loaded anew.
+    return this.#subscribe(seeded.last);
+  }
+
   #set(changes: Partial<SubscriptionState>): void {
     this.#state = Object.freeze({ ...this.#state, ...changes });
   }
@@ -391,7 +473,9 @@ export class KeyMachine {
     this.#working = undefined;
     this.#generation++;
     if (!transient(error)) {
-      this.#set({ phase: "rejected", error });
+      // A refusal for good leaves nothing to confirm a checkpoint's boxes, so none are shown.
+      this.#set({ phase: "rejected", error, ...(this.#unconfirmed ? { boxes: undefined } : {}) });
+      this.#unconfirmed = false;
       return [];
     }
     const ms =
@@ -493,6 +577,7 @@ export class KeyMachine {
     const next = phase ?? this.#state.phase;
     if (next !== "live") return;
     this.#attempt = 0;
+    this.#unconfirmed = false;
     const confirmed = (w.confirmed ??= [...w.boxes.values()].sort(keysetOrder));
     w.spendable ??= spendableNow(confirmed, w.boxes, w.pending);
     const view: BoxView = {
@@ -503,6 +588,48 @@ export class KeyMachine {
     };
     this.#set({ phase: next, boxes: Object.freeze(view) });
   }
+}
+
+/**
+ * A checkpoint's last change and boxes, if it is a view of `key`: its key spelled the same, a
+ * block, and distinct boxes included at or below it. Throws on amounts that are not integers.
+ */
+function seed(
+  key: Key,
+  resume: Checkpoint,
+): { last: BlockRef; boxes: Map<string, ConfirmedBox> } | undefined {
+  const { lastChange, boxes } = resume;
+  if (typeof resume.key !== "object" || keyName(resume.key) !== keyName(key)) return undefined;
+  // The relay closes the socket, every key's, on a `from` it can't read.
+  if (!isHeight(lastChange.height) || !isDigest(lastChange.headerId)) return undefined;
+  if (!Array.isArray(boxes)) return undefined;
+  const held = new Map<string, ConfirmedBox>();
+  for (const box of boxes) {
+    if (!isDigest(box.boxId) || held.has(box.boxId)) return undefined;
+    if (!isHeight(box.inclusionHeight) || box.inclusionHeight > lastChange.height) {
+      return undefined;
+    }
+    // Amounts as `checkpoint` writes them: a number may have lost digits already.
+    if (!isAmount(box.value) || !Array.isArray(box.assets)) return undefined;
+    if (!box.assets.every((t) => isDigest(t.tokenId) && isAmount(t.amount))) return undefined;
+    held.set(box.boxId, ensureUTxOBigInt(box) as ConfirmedBox);
+  }
+  return { last: { height: lastChange.height, headerId: lastChange.headerId }, boxes: held };
+}
+
+/** A block height as the relay reads one: a `u32`. */
+function isHeight(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 0xffff_ffff;
+}
+
+/** A 32-byte id in hex, as the relay reads block, box and token ids. */
+function isDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value);
+}
+
+/** An amount in decimal, as the wire carries it. */
+function isAmount(value: unknown): value is string {
+  return typeof value === "string" && /^\d+$/.test(value);
 }
 
 /**

@@ -1,7 +1,14 @@
 import { ensureUTxOBigInt } from "@fleet-sdk/common";
 import { isDeepStrictEqual } from "node:util";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
-import { Relay, type BlockRef, type Subscription } from "../src/index.ts";
+import {
+  Relay,
+  checkpoint,
+  type BlockRef,
+  type Checkpoint,
+  type Resync,
+  type Subscription,
+} from "../src/index.ts";
 import { SimRelay, until } from "./sim.ts";
 
 let sim: SimRelay;
@@ -210,4 +217,111 @@ test("a box subscription resumes by itself after its socket dropped, with no sna
   );
   expect(reads).toBe(snapshots);
   expect(opened.count).toBe(2);
+});
+
+/** `sub`'s checkpoint once live with the oracle's boxes at `tip`, as stored and read back. */
+async function saved(on: Relay, sub: Subscription, tip: BlockRef): Promise<Checkpoint> {
+  const want = (await sim.expected(sub.key)).boxes.map((b) => ensureUTxOBigInt(b));
+  await until(
+    () =>
+      sub.state.phase === "live" &&
+      on.tip?.headerId === tip.headerId &&
+      isDeepStrictEqual(sub.state.boxes?.confirmed, want),
+    "the key live to save",
+  );
+  const cp = checkpoint(sub.state);
+  if (!cp) throw new Error("no checkpoint of a live key");
+  return JSON.parse(JSON.stringify(cp)) as Checkpoint;
+}
+
+/** A relay that counts its snapshot reads and records its frames and resyncs. */
+function watched(url: string) {
+  const seen = { reads: 0, frames: [] as string[], resyncs: [] as Resync[] };
+  const on = new Relay(url, {
+    fetch: (input, init) => {
+      if ((input as string | URL).toString().includes("/boxes")) seen.reads++;
+      return globalThis.fetch(input, init);
+    },
+    debug: (event) => {
+      if ("frame" in event) seen.frames.push(event.frame);
+      else seen.resyncs.push(event.resync);
+    },
+  });
+  return { on, seen };
+}
+
+test("a resumed subscription replays to what a fresh snapshot at the same tip holds", async () => {
+  const [template] = (await sim.keys()).templates;
+  if (!template) throw new Error("no template");
+  const key = { template };
+  // Another client holds the key meanwhile, so the relay keeps it tracked past the grace period.
+  const keeper = new Relay(sim.url);
+  keeper.subscribe(key);
+  const earlier = new Relay(sim.url);
+  let tip = await sim.settle();
+  const cp = await saved(earlier, earlier.subscribe(key), tip);
+  earlier.close();
+
+  const fresh = new Relay(sim.url);
+  try {
+    // Blocks that change the key, within the relay's window.
+    for (let seed = 10; seed < 14; seed++) {
+      tip = await mine(seed);
+      const boxes = (await sim.expected(key)).boxes;
+      if (!isDeepStrictEqual(boxes, cp.boxes)) break;
+    }
+    const want = (await sim.expected(key)).boxes;
+    expect(want).not.toEqual(cp.boxes);
+
+    const { on, seen } = watched(sim.url);
+    relay = on;
+    const resumed = relay.subscribe(key, { resume: cp });
+    expect(resumed.state.boxes?.lastChange).toEqual(cp.lastChange);
+    await liveAt(resumed, tip, "the resumed key live");
+    expect(seen.reads).toBe(0);
+    expect(seen.resyncs).toEqual([]);
+    const blocks = seen.frames.map((f) => JSON.parse(f) as { type: string });
+    expect(blocks.some((m) => m.type === "block")).toBe(true);
+
+    const snapshot = fresh.subscribe(key);
+    await until(
+      () => snapshot.state.phase === "live" && fresh.tip?.headerId === tip.headerId,
+      "a fresh snapshot live",
+    );
+    expect(resumed.state.boxes?.spendable).toEqual(snapshot.state.boxes?.spendable);
+    expect(resumed.state.boxes?.confirmed).toEqual(snapshot.state.boxes?.confirmed);
+  } finally {
+    fresh.close();
+    keeper.close();
+  }
+});
+
+test("a checkpoint a relay does not track reads a snapshot and goes live with its boxes", async () => {
+  const key = { address: await address(1) };
+  const earlier = new Relay(sim.url);
+  const cp = await saved(earlier, earlier.subscribe(key), await sim.settle());
+  earlier.close();
+
+  // A new relay process tracks nothing.
+  const other = await SimRelay.start();
+  try {
+    await other.ops([{ op: "mine", fromPool: 0, fresh: 3, seed: "1" }]);
+    const tip = await other.settle();
+    const { on, seen } = watched(other.url);
+    relay = on;
+    const sub = relay.subscribe(key, { resume: cp });
+    const want = (await other.expected(key)).boxes.map((b) => ensureUTxOBigInt(b));
+    await until(
+      () =>
+        sub.state.phase === "live" &&
+        relay.tip?.headerId === tip.headerId &&
+        isDeepStrictEqual(sub.state.boxes?.confirmed, want),
+      "the key live on the new relay",
+    );
+    expect(seen.resyncs).toEqual([{ key, by: "relay", reason: "not_tracked" }]);
+    expect(seen.reads).toBeGreaterThan(0);
+  } finally {
+    relay.close();
+    other.stop();
+  }
 });
