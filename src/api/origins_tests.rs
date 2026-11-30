@@ -91,6 +91,40 @@ fn a_scheme_entry_admits_every_origin_of_the_scheme() {
     );
 }
 
+/// The host on any port, or none, as a browser writes the default port; nothing else.
+#[test]
+fn a_port_wildcard_admits_the_host_on_any_port() {
+    let policy = policy(&["http://LocalHost:*", "http://[::1]:*"]);
+    for origin in [
+        "http://localhost",
+        "http://localhost:5173",
+        "HTTP://LOCALHOST:3000",
+        "http://localhost:65535",
+        "http://[::1]:8080",
+        "http://[::1]",
+    ] {
+        assert!(policy.admits(Some(origin.as_bytes())), "{origin}");
+    }
+    for origin in [
+        "https://localhost:5173",
+        "http://localhost.evil.com",
+        "http://localhost.evil.com:5173",
+        "http://localhost:",
+        "http://localhost:5173x",
+        "http://localhost:5173/",
+        "http://localhost@evil.com",
+        "http://localhos",
+        "http://otherhost",
+        "http://otherhost:5173",
+        "http://[::1]:8080:1",
+        "http://é",
+        "null",
+    ] {
+        assert!(!policy.admits(Some(origin.as_bytes())), "{origin}");
+    }
+    assert_eq!(policy.to_string(), "http://localhost:*, http://[::1]:*, no Origin");
+}
+
 #[test]
 fn an_origin_that_is_not_utf8_is_refused() {
     assert!(!policy(&EXTENSIONS).admits(Some(b"chrome-extension://\xff")));
@@ -123,6 +157,21 @@ fn an_entry_a_browser_never_sends_is_refused() {
         "https://:8443",
         "https://a:b:8443",
         "https://[::1]:443",
+        "http://*:*",
+        "http://:*",
+        "http://localhost:8080:*",
+        "http://localhost:*/",
+        "http://*.localhost:*",
+        "http://localhost:**",
+        "http://]",
+        "http://]:*",
+        "http://[",
+        "http://[]",
+        "http://[::1",
+        "http://[::1]x",
+        "http://[::1]x:8080",
+        "http://[not-ipv6]",
+        "http://[::1]]:8080",
     ] {
         let reason = refused(entry);
         assert!(reason.starts_with(&format!("{entry:?}")), "{entry}: {reason}");
@@ -140,6 +189,9 @@ fn an_origin_a_browser_sends_is_accepted() {
         "http://[::1]",
         "http://[::1]:8080",
         "tauri://localhost",
+        "http://localhost:*",
+        "http://127.0.0.1:*",
+        "http://[::1]:*",
     ] {
         assert!(OriginPolicy::parse(&[entry.to_owned()]).is_ok(), "{entry}");
     }
