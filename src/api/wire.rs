@@ -381,7 +381,8 @@ impl Serialize for Extension<'_> {
     }
 }
 
-/// `GET /v1/tokens/metadata`: the known tokens among those asked for, in their order.
+/// `GET /v1/tokens/metadata`: the known tokens among those asked for, in their order. `pending`
+/// is there, and `true`, only for a token whose mint is.
 pub struct TokensBody<'a>(pub &'a [Arc<TokenMetadata>]);
 
 impl Serialize for TokensBody<'_> {
@@ -398,7 +399,7 @@ struct WireToken<'a>(&'a TokenMetadata);
 impl Serialize for WireToken<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let t = self.0;
-        let mut s = serializer.serialize_struct("Token", 5)?;
+        let mut s = serializer.serialize_struct("Token", 6)?;
         s.serialize_field("tokenId", &t.id)?;
         s.serialize_field("mintingTxId", &t.minting_tx_id)?;
         s.serialize_field("emission", &Amount(t.emission))?;
@@ -406,6 +407,9 @@ impl Serialize for WireToken<'_> {
         match &t.standard {
             Standard::None => {}
             Standard::Eip4(eip4) => s.serialize_field("metadata", &WireEip4(eip4))?,
+        }
+        if t.pending {
+            s.serialize_field("pending", &true)?;
         }
         s.end()
     }

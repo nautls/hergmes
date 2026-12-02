@@ -169,8 +169,11 @@ the route's JSON as it came, amounts as base-10 strings:
 | `submitTransaction(tx, { broadcast })` | `POST /v1/transactions`                       |
 | `mempoolTransaction(txId)`             | `GET /v1/mempool/transactions/{txId}`         |
 
-`tokens` answers the metadata of the tokens the relay's node knows among `ids`, leaving out the
-others; more than 100 ids take a request per 100, one after another.
+`tokens` answers the metadata of the tokens the relay knows among `ids`, leaving out the others;
+more than 100 ids take a request per 100, one after another. A token whose mint is still in the
+mempool has `pending: true`. Don't cache it: the mint can be dropped, or replaced by one of the
+same id with other metadata. It can be missing for a moment after a chain
+reorganization.
 
 ```ts
 const { items } = await relay.rest.tokens(tokenIds);

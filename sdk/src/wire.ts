@@ -112,6 +112,11 @@ export interface TokenBase {
   mintingTxId: string;
   /** Every unit minted. */
   emission: string;
+  /**
+   * Set only while the token's mint is in the mempool. Don't cache it then: the mint can be
+   * dropped, or replaced by one of the same id with everything else different.
+   */
+  pending?: true;
 }
 
 /**

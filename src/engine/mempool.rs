@@ -10,10 +10,10 @@ use tracing::debug;
 
 use crate::{
     engine::{
-        BlockRef, Output, PendingTx, PoolBox, TrackingKey, has_templates,
+        BlockRef, Output, PendingTx, PoolBox, PoolMint, TrackingKey, has_templates,
         overlay::{self, DeltaSides, OverlayHash, PendingDelta, TxDelta},
     },
-    types::ergo::{BoxId, ErgoTree, TxId, UTxO, UnconfirmedTransaction},
+    types::ergo::{BoxId, ErgoTree, TokenId, TxId, UTxO, UnconfirmedTransaction},
 };
 
 /// A snapshot the engine accepted.
@@ -262,6 +262,43 @@ impl Mempool {
     pub fn pool_tx(&self, id: &TxId) -> Option<Option<UnconfirmedTransaction>> {
         let s = self.snapshot.as_ref()?;
         Some(s.by_id.get(id).map(|&i| s.txs[i].clone()))
+    }
+
+    /// The mints of the tokens in `ids` among the txs valid at the tip. A tx mints the token
+    /// whose id is its first input's, read as the node's indexer does: the units summed over
+    /// the outputs, the minting box the first output holding it (node 6.0.8, `ExtraIndexer`
+    /// and `IndexedToken.fromBox`). So a tx that mints none of `ids` costs one lookup, and no
+    /// index is kept. Of two txs spending the same first input, the first in canonical order
+    /// that mints.
+    pub fn pool_mints(&self, ids: &[TokenId]) -> Vec<PoolMint> {
+        let Some(s) = &self.snapshot else {
+            return Vec::new();
+        };
+        let mut wanted: HashSet<TokenId> = ids.iter().copied().collect();
+        let mut mints = Vec::new();
+        let firsts: Vec<(TokenId, usize)> = (s.order.iter())
+            .filter_map(|&i| Some((s.txs[i].inputs.first()?.id, i)))
+            .collect();
+
+        for (id, i) in firsts {
+            if wanted.is_empty() {
+                break;
+            }
+            let tx = &s.txs[i];
+            if !wanted.contains(&id) {
+                continue;
+            }
+            let holds = |b: &&UTxO| b.tokens.iter().any(|t| t.id == id);
+            let Some(minting) = tx.outputs.iter().find(holds) else {
+                continue;
+            };
+            let units = tx.outputs.iter().flat_map(|b| &b.tokens);
+            let emission = units.filter(|t| t.id == id).map(|t| t.amount).sum();
+            wanted.remove(&id);
+            mints.push(PoolMint { id, emission, minting: minting.clone() });
+        }
+
+        mints
     }
 
     /// `key`'s overlay, tracked or not. Empty without a snapshot.

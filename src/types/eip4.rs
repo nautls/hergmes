@@ -14,7 +14,7 @@
 use std::mem::size_of;
 
 use crate::types::{
-    Digest, HashDigest,
+    Digest, HashDigest, HexBytes,
     ergo::NonMandatoryRegisters,
     ergo_tree::{byte_coll, byte_coll_pair, int},
 };
@@ -38,6 +38,24 @@ pub struct Eip4 {
 }
 
 impl Standard {
+    /// The standard of a mint the indexer has not listed, all of it read from its box's
+    /// `registers` as the indexer would (node 6.0.8, `IndexedToken.fromBox`), so a token reads
+    /// the same once its mint is confirmed. Only decimals in non-ASCII digits differ: see
+    /// [`read_decimals`].
+    pub fn of_pending_mint(registers: &NonMandatoryRegisters) -> Self {
+        let string = |register: &Option<HexBytes>| {
+            (register.as_ref())
+                .and_then(|r| text(byte_coll(&r.0)?))
+                .unwrap_or_default()
+        };
+        Self::of_mint(
+            string(&registers.r4),
+            string(&registers.r5),
+            read_decimals(registers).unwrap_or(0),
+            registers,
+        )
+    }
+
     /// The standard of a mint whose box holds `registers`, given the name, description and
     /// decimals the indexer read from them (node 6.0.8, `IndexedToken.fromBox`). EIP-4 if the
     /// mint names its token, describes it, gives its decimals or its asset type: the indexer
@@ -56,7 +74,7 @@ impl Standard {
             && description.is_empty()
             && decimals == 0
             && asset.is_none()
-            && !gives_decimals(registers)
+            && read_decimals(registers).is_none()
         {
             return Self::None;
         }
@@ -86,18 +104,17 @@ impl Standard {
     }
 }
 
-/// Whether R6 holds decimals as the indexer reads them (node 6.0.8, `IndexedToken.fromBox`):
-/// an `Int`, or a `Coll[Byte]` holding one in decimal, `0` included. Scala's `toInt` is
-/// Java's `Integer.parseInt`, which also takes non-ASCII digits that this does not; those
-/// decimals are non-zero but for a zero written in them, so the indexer's value catches the
-/// rest.
-fn gives_decimals(registers: &NonMandatoryRegisters) -> bool {
-    registers.r6.as_ref().is_some_and(|r6| {
-        byte_coll(&r6.0).map_or_else(
-            || int(&r6.0).is_some(),
-            |b| std::str::from_utf8(b).is_ok_and(|s| s.parse::<i32>().is_ok()),
-        )
-    })
+/// R6's decimals as the indexer reads them (node 6.0.8, `IndexedToken.fromBox`): an `Int`, or
+/// a `Coll[Byte]` holding one in decimal, `0` included. Scala's `toInt` is Java's
+/// `Integer.parseInt`, which also takes non-ASCII digits that this does not. For an indexed
+/// mint those decimals are non-zero but for a zero written in them, so the indexer's value
+/// catches the rest; a pending mint has none until it is indexed.
+fn read_decimals(registers: &NonMandatoryRegisters) -> Option<i32> {
+    let r6 = &registers.r6.as_ref()?.0;
+    match byte_coll(r6) {
+        Some(b) => std::str::from_utf8(b).ok()?.parse().ok(),
+        None => int(r6),
+    }
 }
 
 /// The asset types EIP-4 registers ("Asset types"), each R7's category and subcategory.

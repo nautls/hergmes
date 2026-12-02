@@ -3,6 +3,9 @@
 //!
 //! A token id here is not a key: the read keeps no engine state and streams nothing, so it is
 //! outside the key policy and the supply limit, and a wallet can name any token it holds.
+//!
+//! That includes one it holds only in a pending tx: a token the indexer does not know is looked
+//! for among the engine's pool txs, and served marked pending if one mints it.
 
 use std::{collections::HashMap, mem::size_of, sync::Arc};
 
@@ -10,9 +13,10 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use moka::{policy::EvictionPolicy, sync::Cache};
 
 use crate::{
-    adapters::cache::ENTRY,
+    adapters::{EngineHandle, cache::ENTRY},
     api::ApiError,
     clients::NodeSource,
+    engine::{Query, Reply},
     types::ergo::{IndexedToken, TokenId, TokenMetadata},
 };
 
@@ -30,15 +34,16 @@ const BOX_READS: usize = 8;
 /// 4096 bytes (`SigmaConstants.MaxBoxSize`), so one token weighs from about 500 bytes to about
 /// 4.6 KB: weighing by bytes keeps the budget true where a count would be off by up to nine
 /// times. A typical token weighs about 550 bytes, most of it the entry's overhead, and an NFT
-/// with its links about 750, so this keeps 5,500 to 7,500.
-pub const CACHE_BUDGET: u64 = 4 << 20;
+/// with its links about 750, so this keeps 22,000 to 30,000.
+pub const CACHE_BUDGET: u64 = 16 << 20;
 
 pub struct Tokens<S> {
     source: S,
     /// Tokens served so far, least recently read evicted first. A token never changes once
     /// its mint is indexed, so nothing is invalidated. Unknown ids are not kept: the indexer
-    /// may reach their mint later. A mint undone by a reorg stays until evicted, which serves
-    /// a token that may not exist; the same tx usually mints it again on the new branch.
+    /// may reach their mint later. Nor are pending mints ([`TokenMetadata::pending`]). A mint
+    /// undone by a reorg stays until evicted, which serves a token that may not exist; the same
+    /// tx usually mints it again on the new branch.
     cache: Cache<TokenId, Arc<TokenMetadata>>,
 }
 
@@ -48,11 +53,22 @@ impl<S: NodeSource> Tokens<S> {
     }
 
     /// The metadata of the tokens named in `ids`, comma-separated, in their order and each
-    /// once; unknown tokens, and tokens whose minting box the indexer no longer knows, are
-    /// left out. For the ids not kept, one node call, then one per
-    /// token found to read its minting box; none if every id is kept. A node failure fails
-    /// the whole request.
-    pub async fn metadata(&self, ids: Option<&str>) -> Result<Vec<Arc<TokenMetadata>>, ApiError> {
+    /// once. For the ids not kept, one engine query and one node call, then one node call per
+    /// token found to read its minting box; none if every id is kept. A node failure fails the
+    /// whole request.
+    ///
+    /// A token the indexer does not know, or whose minting box it no longer does, is served
+    /// pending if a tx of the engine's pool mints it, and left out otherwise. The pool is read
+    /// before the indexer, whose answer wins, so a token is not missed as its mint confirms: the
+    /// engine drops the tx only with its block, which it applies only once indexed
+    /// (`BlockConsumer`), so a mint gone from the pool by then is one the indexer knows. Read
+    /// after, a block between the two would hide it from both. After a revert the engine has no
+    /// pool until the next snapshot, and pending mints are left out.
+    pub async fn metadata(
+        &self,
+        engine: &impl EngineHandle,
+        ids: Option<&str>,
+    ) -> Result<Vec<Arc<TokenMetadata>>, ApiError> {
         let ids = parse(ids)?;
         let mut found: HashMap<TokenId, Arc<TokenMetadata>> = HashMap::with_capacity(ids.len());
         let mut missing = Vec::new();
@@ -63,6 +79,14 @@ impl<S: NodeSource> Tokens<S> {
             }
         }
         if !missing.is_empty() {
+            let mints = match engine.query(Query::PoolMints(missing.clone())).await? {
+                Reply::PoolMints(mints) => mints,
+                other => unreachable!("`Query::PoolMints` answered {other:?}"),
+            };
+            for mint in mints {
+                let token = TokenMetadata::pending(mint.id, mint.emission, &mint.minting);
+                found.insert(token.id, Arc::new(token));
+            }
             let fetched = self
                 .source
                 .tokens(&missing)

@@ -262,7 +262,9 @@ async fn token_metadata<S: NodeSource, E: EngineHandle>(
     State(api): State<Arc<Api<S, E>>>,
     params: Params,
 ) -> Result<Response, ApiError> {
-    let tokens = api.tokens.metadata(param(&params, "ids")).await?;
+    let tokens = (api.tokens)
+        .metadata(&api.engine, param(&params, "ids"))
+        .await?;
     Ok(Json(TokensBody(&tokens)).into_response())
 }
 

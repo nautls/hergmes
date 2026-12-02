@@ -1,7 +1,7 @@
 //! The token metadata service: what a request is answered with, against `SimChain`; which ids
 //! reach the node and what is kept, against the node client and the recorded batch.
 
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use serde_json::{Value, json};
 use wiremock::{
@@ -11,12 +11,19 @@ use wiremock::{
 
 use super::*;
 use crate::{
+    adapters::{EngineGone, Follower, follower},
     clients::NodeClient,
+    engine::{Config, Engine, EngineError, Event, Output},
     fixtures::{self, load, sample},
-    sim::{Chain, Endpoint, GENESIS_TOKENS, SimChain, SimConfig, token_id},
+    sim::{
+        Chain, Endpoint, GENESIS_TOKENS, SimChain, SimConfig, SimTx,
+        testing::{tx, utxo},
+        token_id,
+    },
     types::{
         address::Network,
         eip4::{Asset, AssetType, Eip4, Standard},
+        ergo::BoxById,
     },
 };
 
@@ -27,6 +34,11 @@ fn unknown() -> TokenId {
 fn sim() -> (SimChain, Tokens<SimChain>) {
     let sim = SimChain::new(Chain::new(SimConfig::default()));
     (sim.clone(), Tokens::new(sim))
+}
+
+/// An engine with no pool, so it knows no pending mint.
+fn engine() -> Mutex<Engine> {
+    Mutex::new(Engine::new(Config::default()))
 }
 
 fn joined(ids: &[TokenId]) -> String {
@@ -62,7 +74,7 @@ async fn known_tokens_are_served_in_request_order_once_each() {
     asked.push(',');
     asked.push_str(&ids[0].to_string().to_uppercase());
 
-    let served = tokens.metadata(Some(&asked)).await.unwrap();
+    let served = tokens.metadata(&engine(), Some(&asked)).await.unwrap();
     let expected: Vec<TokenMetadata> = {
         let chain = sim.lock();
         chain
@@ -88,13 +100,16 @@ async fn known_tokens_are_kept_and_unknown_ids_asked_again() {
     let (sim, tokens) = sim();
     let nft = token_id("nft-a");
     let asked = joined(&[nft, unknown()]);
-    tokens.metadata(Some(&asked)).await.unwrap();
+    tokens.metadata(&engine(), Some(&asked)).await.unwrap();
     let calls = sim.calls().len();
 
-    tokens.metadata(Some(&nft.to_string())).await.unwrap();
+    tokens
+        .metadata(&engine(), Some(&nft.to_string()))
+        .await
+        .unwrap();
     assert_eq!(sim.calls().len(), calls, "no node call for a kept token");
 
-    let served = tokens.metadata(Some(&asked)).await.unwrap();
+    let served = tokens.metadata(&engine(), Some(&asked)).await.unwrap();
     assert_eq!(ids_of(&served), [nft]);
     assert_eq!(sim.calls()[calls..], [Endpoint::Tokens], "the unknown id is asked again");
 }
@@ -105,37 +120,211 @@ async fn known_tokens_are_kept_and_unknown_ids_asked_again() {
 async fn each_token_found_reads_its_minting_box_once() {
     let (sim, tokens) = sim();
     let asked = joined(&[token_id("nft-a"), unknown(), token_id("nft-b")]);
-    tokens.metadata(Some(&asked)).await.unwrap();
+    tokens.metadata(&engine(), Some(&asked)).await.unwrap();
     assert_eq!(sim.calls(), [Endpoint::Tokens, Endpoint::IndexedBox, Endpoint::IndexedBox]);
 
-    tokens.metadata(Some(&asked)).await.unwrap();
+    tokens.metadata(&engine(), Some(&asked)).await.unwrap();
     assert_eq!(sim.calls()[3..], [Endpoint::Tokens], "only the unknown id is asked again");
 }
 
-/// A token asked for before its mint is indexed is served once it is.
+/// A mint is served pending once the engine has it in its pool, at no more than the node call
+/// that does not find it, until it is indexed, and confirmed from then on. Pending metadata is
+/// never kept: another tx can mint the id.
 #[tokio::test]
-async fn a_token_unknown_before_its_mint_is_served_after() {
+async fn a_mint_is_served_pending_then_confirmed() {
     let (sim, tokens) = sim();
-    let (tx, id) = {
-        let mut chain = sim.lock();
-        let input = chain.utxo().into_values().next().unwrap();
-        let to = chain.trees()[0].clone();
-        (chain.mint(&input.id, 7, &to), input.id)
+    let engine = engine();
+    let mut follower = Follower::new(sim.clone(), follower::Config::default());
+    let mut now = tokio::time::Instant::now();
+    let mut tick = async || {
+        follower.tick(&engine, now).await.unwrap();
+        now += Duration::from_secs(60);
     };
-    sim.lock().submit(tx.clone());
-    assert!(
-        tokens
-            .metadata(Some(&id.to_string()))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let (id, first, second) = {
+        let mut chain = sim.lock();
+        let input = chain.utxo().into_values().next().unwrap().id;
+        let to = chain.trees()[0].clone();
+        (input, chain.mint(&input, 7, &to), chain.mint(&input, 9, &to))
+    };
+    let nft = token_id("nft-a");
+    let asked = joined(&[id, nft, unknown()]);
+    tokens.metadata(&engine, Some(&asked)).await.unwrap();
 
-    sim.lock().mine_txs(vec![tx.clone()]);
-    let served = tokens.metadata(Some(&id.to_string())).await.unwrap();
+    let pending = |tx: &SimTx, emission| TokenMetadata {
+        id,
+        minting_tx_id: tx.id,
+        emission,
+        standard: Standard::None,
+        pending: true,
+    };
+    sim.lock().submit(first.clone());
+    tick().await;
+    let calls = sim.calls().len();
+    let served = tokens.metadata(&engine, Some(&asked)).await.unwrap();
+    assert_eq!(ids_of(&served), [id, nft], "in request order, the unknown id left out");
+    assert_eq!(*served[0], pending(&first, 7));
+    assert!(!served[1].pending);
+    assert_eq!(sim.calls()[calls..], [Endpoint::Tokens]);
+
+    // Replaced by a tx minting the same id.
+    sim.lock().drop_tx(&first.id);
+    sim.lock().submit(second.clone());
+    tick().await;
+    let served = tokens.metadata(&engine, Some(&asked)).await.unwrap();
+    assert_eq!(*served[0], pending(&second, 9));
+
+    // Mined, but not indexed yet: the engine waits for the indexer, so it still has the mint.
+    sim.lock().set_indexer_lag(1);
+    sim.lock().mine_txs(vec![second.clone()]);
+    tick().await;
+    let served = tokens.metadata(&engine, Some(&asked)).await.unwrap();
+    assert_eq!(*served[0], pending(&second, 9));
+
+    sim.lock().settle_indexer();
+    tick().await;
+    let served = tokens.metadata(&engine, Some(&asked)).await.unwrap();
+    assert_eq!(*served[0], TokenMetadata { pending: false, ..pending(&second, 9) });
+}
+
+/// An engine that a block with `mint` reaches, indexed already, right before or right after it
+/// answers for its pool's mints.
+struct MinedAround {
+    engine: Mutex<Engine>,
+    sim: SimChain,
+    mint: Arc<SimTx>,
+    before: bool,
+}
+
+impl MinedAround {
+    fn mine(&self) {
+        let block = {
+            let mut chain = self.sim.lock();
+            let mined = chain.mine_txs(vec![self.mint.clone()]);
+            chain.oracle().indexed_block(mined.height)
+        };
+        (self.engine.lock().unwrap())
+            .apply(Event::BlockApplied(block))
+            .unwrap();
+    }
+}
+
+impl EngineHandle for MinedAround {
+    async fn apply(&self, event: Event) -> Result<Result<Vec<Output>, EngineError>, EngineGone> {
+        self.engine.apply(event).await
+    }
+
+    async fn query(&self, query: Query) -> Result<Reply, EngineGone> {
+        let mints = matches!(query, Query::PoolMints(_));
+        if mints && self.before {
+            self.mine();
+        }
+        let reply = self.engine.query(query).await;
+        if mints && !self.before {
+            self.mine();
+        }
+        reply
+    }
+}
+
+/// A mint confirmed while a request for it runs is served, on whichever side of the pool's
+/// answer its block lands.
+#[tokio::test]
+async fn a_mint_confirmed_during_a_request_is_served() {
+    for before in [true, false] {
+        let (sim, tokens) = sim();
+        let (id, mint) = {
+            let mut chain = sim.lock();
+            let input = chain.utxo().into_values().next().unwrap().id;
+            let to = chain.trees()[0].clone();
+            (input, chain.mint(&input, 7, &to))
+        };
+        sim.lock().submit(mint.clone());
+        let engine = MinedAround { engine: engine(), sim: sim.clone(), mint, before };
+        Follower::new(sim, follower::Config::default())
+            .tick(&engine, tokio::time::Instant::now())
+            .await
+            .unwrap();
+
+        let served = tokens
+            .metadata(&engine, Some(&id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&served), [id], "mined before the answer: {before}");
+        assert!(!served[0].pending, "the indexer knew it by its answer");
+    }
+}
+
+/// A mint the indexer has is served confirmed, though the engine has not seen its block and
+/// still holds it in its pool.
+#[tokio::test]
+async fn a_confirmed_mint_is_never_served_pending() {
+    let (sim, tokens) = sim();
+    let engine = engine();
+    let mut follower = Follower::new(sim.clone(), follower::Config::default());
+    let (id, mint) = {
+        let mut chain = sim.lock();
+        let input = chain.utxo().into_values().next().unwrap().id;
+        let to = chain.trees()[0].clone();
+        (input, chain.mint(&input, 7, &to))
+    };
+    sim.lock().submit(mint.clone());
+    follower
+        .tick(&engine, tokio::time::Instant::now())
+        .await
+        .unwrap();
+    sim.lock().mine_txs(vec![mint]);
+
+    let pool = engine.lock().unwrap().query(Query::PoolMints(vec![id]));
+    assert!(matches!(pool, Reply::PoolMints(mints) if mints.len() == 1));
+    let served = tokens
+        .metadata(&engine, Some(&id.to_string()))
+        .await
+        .unwrap();
     assert_eq!(served.len(), 1);
-    assert_eq!(served[0].emission, 7);
-    assert_eq!(served[0].minting_tx_id, tx.id);
+    assert!(!served[0].pending);
+}
+
+/// A token the indexer lists whose minting box it no longer knows, as after a reorg that put
+/// the mint back in the pool, is served pending.
+#[tokio::test]
+async fn a_mint_back_in_the_pool_is_served_pending() {
+    let server = MockServer::start().await;
+    let tokens = node(&server).await;
+    let recorded: Vec<Value> = load("tokens_eip4");
+    Mock::given(path("/blockchain/tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([recorded[0]])))
+        .mount(&server)
+        .await;
+    minting_boxes(&server, "box_by_id_unknown").await;
+
+    let minting = load::<BoxById>("minting_box_picture").indexed.utxo;
+    let id: TokenId = recorded[0]["id"].as_str().unwrap().parse().unwrap();
+    let mut input = utxo(1, 0, 1, &[]);
+    input.id = id;
+    let mut mint = tx(2, vec![input], vec![minting.clone()]);
+    mint.id = minting.transaction_id;
+    let engine = engine();
+    {
+        let mut engine = engine.lock().unwrap();
+        let chain = Chain::new(SimConfig::default());
+        let tip = chain.tip();
+        let block = chain.oracle().indexed_block(tip.height);
+        engine.apply(Event::BlockApplied(block)).unwrap();
+        let txs = vec![mint].into();
+        engine
+            .apply(Event::MempoolSnapshot { txs, observed_tip: tip })
+            .unwrap();
+    }
+    let served = tokens
+        .metadata(&engine, Some(&id.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(served.len(), 1);
+    assert!(served[0].pending);
+    assert_eq!(served[0].minting_tx_id, minting.transaction_id);
+    assert_eq!(eip4(&served[0]).name.as_ref(), "Token Name");
+    assert!(eip4(&served[0]).asset.is_some());
+    assert!(tokens.cache.get(&id).is_none());
 }
 
 #[tokio::test]
@@ -153,13 +342,13 @@ async fn ids_are_refused_before_any_node_call() {
         (Some(&format!("{id}0")), "invalid_token_id"),
         (Some(&format!(" {id}")), "invalid_token_id"),
     ] {
-        let error = tokens.metadata(ids).await.unwrap_err();
+        let error = tokens.metadata(&engine(), ids).await.unwrap_err();
         assert_eq!(error.code(), code, "{ids:?}");
     }
     assert!(sim.calls().is_empty(), "no node call");
 
     let most = vec![id.as_str(); MAX_IDS].join(",");
-    assert_eq!(tokens.metadata(Some(&most)).await.unwrap().len(), 1);
+    assert_eq!(tokens.metadata(&engine(), Some(&most)).await.unwrap().len(), 1);
 }
 
 async fn node(server: &MockServer) -> Tokens<NodeClient> {
@@ -207,7 +396,10 @@ async fn the_recorded_mints_are_served_with_their_assets() {
     }
     let ids: Vec<TokenId> =
         serde_json::from_value(fixtures["tokens_eip4"]["body"].clone()).unwrap();
-    let served = tokens.metadata(Some(&joined(&ids))).await.unwrap();
+    let served = tokens
+        .metadata(&engine(), Some(&joined(&ids)))
+        .await
+        .unwrap();
     assert_eq!(ids_of(&served), ids);
     for (token, name) in served
         .iter()
@@ -240,7 +432,10 @@ async fn the_recorded_mints_are_served_with_their_assets() {
     );
     assert_eq!(eip4(&served[1]).asset, None, "the plain token has none");
 
-    tokens.metadata(Some(&joined(&ids))).await.unwrap();
+    tokens
+        .metadata(&engine(), Some(&joined(&ids)))
+        .await
+        .unwrap();
 }
 
 /// A token whose minting box the indexer no longer knows (a reorg since its listing) has no
@@ -259,7 +454,13 @@ async fn a_token_whose_minting_box_is_unknown_is_left_out_and_not_kept() {
     minting_boxes(&server, "box_by_id_unknown").await;
 
     for _ in 0..2 {
-        assert!(tokens.metadata(Some(&nft)).await.unwrap().is_empty());
+        assert!(
+            tokens
+                .metadata(&engine(), Some(&nft))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -303,13 +504,13 @@ async fn a_503_reading_a_minting_box_fails_the_request_and_keeps_the_reads_done(
         .await;
 
     let both = format!("{nft},{small}");
-    let error = tokens.metadata(Some(&both)).await.unwrap_err();
+    let error = tokens.metadata(&engine(), Some(&both)).await.unwrap_err();
     assert_eq!(error, ApiError::NodeUnavailable { retry_after: Some(Duration::from_secs(3)) });
     let [nft_id, small_id]: [TokenId; 2] = [&nft, &small].map(|id| id.parse().unwrap());
     assert!(tokens.cache.get(&nft_id).is_none());
     assert!(tokens.cache.get(&small_id).is_some(), "the read done before the failure is kept");
 
-    tokens.metadata(Some(&both)).await.unwrap_err();
+    tokens.metadata(&engine(), Some(&both)).await.unwrap_err();
 }
 
 /// The node is asked only for the ids not kept, once each, in request order.
@@ -335,9 +536,9 @@ async fn only_missing_ids_reach_the_node() {
         .mount(&server)
         .await;
 
-    tokens.metadata(Some(&nft)).await.unwrap();
+    tokens.metadata(&engine(), Some(&nft)).await.unwrap();
     let served = tokens
-        .metadata(Some(&format!("{small},{nft},{small},{large}")))
+        .metadata(&engine(), Some(&format!("{small},{nft},{small},{large}")))
         .await
         .unwrap();
     let names: Vec<&str> = served.iter().map(|t| &*eip4(t).name).collect();
@@ -359,7 +560,10 @@ async fn the_recorded_batch_is_served() {
         .mount(&server)
         .await;
     let ids: Vec<TokenId> = serde_json::from_value(requested).unwrap();
-    let served = tokens.metadata(Some(&joined(&ids))).await.unwrap();
+    let served = tokens
+        .metadata(&engine(), Some(&joined(&ids)))
+        .await
+        .unwrap();
     assert_eq!(ids_of(&served), [ids[0], ids[1], ids[3]]);
 }
 
@@ -372,7 +576,10 @@ async fn a_503_fails_the_request_with_its_wait() {
         .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "7"))
         .mount(&server)
         .await;
-    let error = tokens.metadata(Some(&sample("nft"))).await.unwrap_err();
+    let error = tokens
+        .metadata(&engine(), Some(&sample("nft")))
+        .await
+        .unwrap_err();
     assert_eq!(error, ApiError::NodeUnavailable { retry_after: Some(Duration::from_secs(7)) });
 }
 
@@ -384,6 +591,7 @@ fn the_cache_stays_within_its_budget() {
         id: crate::sim::testing::digest(n),
         minting_tx_id: crate::sim::testing::digest(n),
         emission: 1,
+        pending: false,
         standard: Standard::Eip4(Eip4 {
             name: "n".into(),
             description: "d".repeat(description).into(),

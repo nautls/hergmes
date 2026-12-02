@@ -7,7 +7,9 @@ use crate::{
         BlockRef, BoxKey, ChainLink, Spend, StoredBox, Totals, TrackingKey,
         overlay::{PendingDelta, TxDelta},
     },
-    types::ergo::{BoxId, ErgoTree, IndexedBlock, IndexedBox, TxId, UTxO, UnconfirmedTransaction},
+    types::ergo::{
+        BoxId, ErgoTree, IndexedBlock, IndexedBox, TokenId, TxId, UTxO, UnconfirmedTransaction,
+    },
 };
 
 /// An input to the engine, sent by the adapters.
@@ -101,6 +103,9 @@ pub enum Query {
     /// One tx of the snapshot in use, among the txs the overlay uses, valid at the tip. Not
     /// activity for any key.
     PoolTx(TxId),
+    /// The mints of these tokens in the snapshot in use, among the txs the overlay uses, valid
+    /// at the tip. One walk for all of them, so a request asks once. Not activity for any key.
+    PoolMints(Vec<TokenId>),
     MempoolSnapshot,
     /// The messages that bring a client from `from` to the tip: replayed blocks or
     /// rollbacks, then the overlay and the balance, or a resync. Without `from` (a
@@ -134,6 +139,9 @@ pub enum Reply {
     /// `None` without a snapshot in use, so a tx can't be said to be pending or not; `Some`
     /// of the tx if the snapshot has it.
     PoolTx(Option<Option<UnconfirmedTransaction>>),
+    /// One per token a tx of the snapshot mints, in no order a caller may rely on; none without
+    /// a snapshot.
+    PoolMints(Vec<PoolMint>),
     MempoolSnapshot(Option<(Arc<[UnconfirmedTransaction]>, BlockRef)>),
     CatchUp(Vec<Output>),
     Stats(Stats),
@@ -146,6 +154,16 @@ pub enum PoolBox {
     Spent,
     /// A pool tx creates it and none spends it: spendable now, but pending.
     Created(Arc<UTxO>),
+}
+
+/// A token a tx of the mempool snapshot mints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolMint {
+    pub id: TokenId,
+    /// Every unit minted, summed over the tx's outputs.
+    pub emission: u64,
+    /// The minting box: the tx's first output holding the token.
+    pub minting: UTxO,
 }
 
 /// The engine's sizes, for the metrics.

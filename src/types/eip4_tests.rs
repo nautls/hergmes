@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     fixtures,
-    types::{HexBytes, ergo::BoxById},
+    types::{
+        HexBytes,
+        ergo::{BoxById, IndexedToken},
+    },
 };
 
 fn hex(s: &str) -> HexBytes {
@@ -232,6 +235,57 @@ fn any_one_field_is_eip4() {
         panic!("an asset type alone is EIP-4");
     };
     assert_eq!(nft.asset.unwrap().asset_type, AssetType::NftPicture);
+}
+
+/// A pending mint is read as the indexer reads a confirmed one: the recorded mints, against the
+/// node's own listing of them.
+#[test]
+fn a_pending_mint_reads_as_the_indexer_lists_it() {
+    let listed: Vec<IndexedToken> = fixtures::load("tokens_eip4");
+    assert_eq!(listed.len(), 2);
+    for (token, name) in listed
+        .into_iter()
+        .zip(["minting_box_picture", "minting_box_plain"])
+    {
+        let registers = minting_box(name);
+        assert_eq!(
+            Standard::of_pending_mint(&registers),
+            Standard::of_mint(token.name, token.description, token.decimals, &registers),
+            "{name}"
+        );
+    }
+}
+
+/// Registers the recorded mints don't cover, as `IndexedToken.fromBox` reads them: text decoded
+/// with invalid bytes replaced, decimals signed and from an `Int` or a string, and any other
+/// shape the default.
+#[test]
+fn a_pending_mints_fields_are_read_from_its_registers() {
+    let read = |r4: &str, r5: &str, r6: Option<&str>| {
+        let registers = NonMandatoryRegisters {
+            r4: Some(hex(r4)),
+            r5: Some(hex(r5)),
+            r6: r6.map(hex),
+            ..Default::default()
+        };
+        match Standard::of_pending_mint(&registers) {
+            Standard::Eip4(t) => Some((t.name.to_string(), t.description.to_string(), t.decimals)),
+            Standard::None => None,
+        }
+    };
+    let fields = |name: &str, description: &str, decimals| {
+        Some((name.to_owned(), description.to_owned(), decimals))
+    };
+    let (a, bad, int) = (coll(b"a"), coll(b"a\xffb"), "0402");
+    assert_eq!(read(&a, &bad, Some(&coll(b"8"))), fields("a", "a\u{fffd}b", 8));
+    assert_eq!(read(int, &a, Some("0410")), fields("", "a", 8), "an Int R6, and an Int R4");
+    assert_eq!(read(&a, int, Some(&coll(b"-2"))), fields("a", "", -2));
+    assert_eq!(read(&a, &a, Some(&coll(b"1.5"))), fields("a", "a", 0));
+    assert_eq!(read(&a, &a, Some("0502")), fields("a", "a", 0), "a Long R6");
+    assert_eq!(read(&a, &a, None), fields("a", "a", 0));
+    assert_eq!(read(int, int, Some(&coll(b"0"))), fields("", "", 0), "decimals of 0 alone");
+    assert_eq!(read(int, int, Some("0502")), None);
+    assert_eq!(Standard::of_pending_mint(&NonMandatoryRegisters::default()), Standard::None);
 }
 
 /// The indexer's defaults, with nothing in R6 that it reads as decimals: text that is no

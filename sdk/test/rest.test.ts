@@ -219,12 +219,21 @@ test("tokens' metadata, any supply, in the order asked", async () => {
   const unknown = "ab".repeat(32);
   const ids = [unknown, ...tokens.map((t) => t.tokenId).reverse()];
   const { items } = await client.tokens(ids);
-  // Tokens minted in the pool only, or on an orphaned branch, are unknown to the indexer.
+  // A token minted on an orphaned branch only is unknown.
   const known = ids.filter((id) => items.some((t) => t.tokenId === id));
   expect(items.map((t) => t.tokenId)).toEqual(known);
   for (const token of items) {
-    expect(token.emission).toBe(emissions.get(token.tokenId));
     expect(token.mintingTxId).toMatch(/^[0-9a-f]{64}$/);
+    if (token.pending) {
+      // Minted by the pool tx it names, which spends the box of its id first.
+      const tx = await client.mempoolTransaction(token.mintingTxId);
+      expect(tx.inputs[0]?.boxId).toBe(token.tokenId);
+      const held = tx.outputs.flatMap((b) => b.assets).filter((a) => a.tokenId === token.tokenId);
+      expect(token.emission).toBe(String(held.reduce((sum, a) => sum + BigInt(a.amount), 0n)));
+    } else {
+      expect(token).not.toHaveProperty("pending");
+      expect(token.emission).toBe(emissions.get(token.tokenId));
+    }
   }
   // Only genesis tokens are named, so only they are EIP-4; any other has no metadata.
   const names = items.flatMap((t) => (t.standard === "eip-4" ? [t.metadata.name] : []));

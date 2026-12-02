@@ -129,8 +129,8 @@ export class RestClient {
   }
 
   /**
-   * The metadata of the tokens among `ids` the relay's node knows, in their order and each
-   * once in any case; unknown ids are left out. Over 100 ids are asked 100 per request, one
+   * The metadata of the tokens among `ids` the relay knows, in their order and each once in any
+   * case; unknown ids are left out. A token minted in the mempool only is `pending`. Over 100 ids are asked 100 per request, one
    * request after another, and answered as one list. No ids make no request.
    */
   async tokens(ids: readonly string[], options: RequestOptions = {}): Promise<TokenList> {

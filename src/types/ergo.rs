@@ -364,6 +364,10 @@ pub struct TokenMetadata {
     pub minting_tx_id: TxId,
     pub emission: u64,
     pub standard: Standard,
+    /// Whether the mint is in the mempool only. It may never confirm, and another tx spending
+    /// the same first input can mint the same id with everything else different, so none of
+    /// this may be kept.
+    pub pending: bool,
 }
 
 impl TokenMetadata {
@@ -379,6 +383,18 @@ impl TokenMetadata {
                 token.decimals,
                 &minting.registers,
             ),
+            pending: false,
+        }
+    }
+
+    /// Token `id`, whose mint is in the mempool: `emission` units, `minting` its minting box.
+    pub fn pending(id: TokenId, emission: u64, minting: &UTxO) -> Self {
+        Self {
+            id,
+            minting_tx_id: minting.transaction_id,
+            emission,
+            standard: Standard::of_pending_mint(&minting.registers),
+            pending: true,
         }
     }
 }

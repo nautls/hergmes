@@ -7,7 +7,7 @@ use proptest::{prelude::*, sample::Index};
 
 use super::*;
 use crate::{
-    engine::{PendingTx, PoolBox, overlay::TxDelta},
+    engine::{PendingTx, PoolBox, PoolMint, overlay::TxDelta},
     sim::{self, Chain, Oracle, SimConfig, SimOp, reference_delta, strategy},
     types::{
         Digest,
@@ -1684,6 +1684,40 @@ impl Harness {
             };
         }
 
+        // A token is minted in the pool if a tx of the reference order spends the box of its id
+        // first and has outputs holding it. Asked at once of every token known, and of every
+        // listed tx's first input, so of txs that mint nothing too.
+        let firsts = self.held.iter().flat_map(|txs| txs.iter());
+        let tokens: BTreeSet<BoxId> = firsts
+            .map(|tx| tx.inputs[0].id)
+            .chain(self.chain.known_tokens().keys().copied())
+            .collect();
+        let query = Query::PoolMints(tokens.iter().copied().collect());
+        let Reply::PoolMints(mut answer) = self.engine.query(query) else {
+            panic!("a pool mints reply");
+        };
+        answer.sort_by_key(|m| m.id);
+        let expected: Vec<PoolMint> = (tokens.into_iter())
+            .filter_map(|id| {
+                order
+                    .iter()
+                    .filter(|tx| tx.inputs[0].id == id)
+                    .find_map(|tx| {
+                        let amount = |b: &UTxO| -> u64 {
+                            let held = b.tokens.iter().filter(|t| t.id == id);
+                            held.map(|t| t.amount).sum()
+                        };
+                        let minting = tx.outputs.iter().find(|b| amount(b) > 0)?.clone();
+                        let emission = tx.outputs.iter().map(amount).sum();
+                        Some(PoolMint { id, emission, minting })
+                    })
+            })
+            .collect();
+        assert_eq!(answer, expected, "pool mints");
+        if !expected.is_empty() {
+            self.seen.insert("token minted in the pool");
+        }
+
         // Every live client holds the oracle's state at the tip.
         for client in self.clients.iter().filter(|c| c.live) {
             let (balance, overlay) = expected_for(self, &client.key, &utxo, &ids);
@@ -1868,6 +1902,7 @@ fn random_histories_reach_the_hard_engine_cases() {
         "pool box created",
         "pool tx served",
         "pool tx left out at the tip",
+        "token minted in the pool",
         "block leaves a key with boxes unchanged",
         "block changes a key with no overlay or balance after it",
         "change chained across unchanged blocks",
