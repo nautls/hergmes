@@ -755,6 +755,7 @@ async fn a_box_by_id_is_served_alone_in_either_case() {
         assert_eq!(body["boxId"], utxo.id.to_string());
         assert_eq!(body["inclusionHeight"], key.inclusion_height);
         assert_eq!(body["value"], utxo.value.to_string());
+        assert_eq!(body.get("spentBy"), Some(&serde_json::Value::Null), "{body}");
         assert!(body.get("asOf").is_none(), "{body}");
     }
     for bad in ["abcd", &format!("{id}0"), "%FF"] {
@@ -763,6 +764,33 @@ async fn a_box_by_id_is_served_alone_in_either_case() {
     }
     let unknown = format!("/v1/boxes/{}", "ab".repeat(32));
     assert_eq!(f.error(&unknown, StatusCode::NOT_FOUND).await, "box_not_found");
+}
+
+/// A box stays served once spent, naming the tx: pending while it is in the pool, then not,
+/// from the block on, even while the engine still has the tx in its pool snapshot.
+#[tokio::test(start_paused = true)]
+async fn a_spent_box_names_the_tx_that_spends_it() {
+    let mut f = Fixture::new();
+    let (spent, tx) = {
+        let mut chain = f.sim.lock();
+        let spent = crate::sim::testing::box_of(&chain, 0);
+        let to = chain.trees()[1].clone();
+        let tx = chain.transfer(&[spent], &to);
+        chain.submit(tx.clone());
+        (spent, tx)
+    };
+    let uri = format!("/v1/boxes/{spent}");
+    let spent_by = |pending: bool| serde_json::json!({ "transactionId": tx.id.to_string(), "pending": pending });
+    f.tick();
+    let body = f.ok(&uri).await;
+    assert_eq!(body["boxId"], spent.to_string());
+    assert!(body["inclusionHeight"].is_u64(), "{body}");
+    assert_eq!(body["spentBy"], spent_by(true));
+
+    f.sim.lock().mine_txs(vec![tx.clone()]);
+    assert_eq!(f.ok(&uri).await["spentBy"], spent_by(false), "before the engine has the block");
+    f.tick();
+    assert_eq!(f.ok(&uri).await["spentBy"], spent_by(false));
 }
 
 /// A pending tx is served whole from the engine's snapshot, in either case, until a block

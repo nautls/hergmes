@@ -176,29 +176,30 @@ pub struct IndexedBox {
 
 impl<'de> Deserialize<'de> for IndexedBox {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        NodeBox::deserialize(deserializer)?.indexed()
+        <NodeBox>::deserialize(deserializer)?.indexed()
     }
 }
 
-/// A box as `/blockchain/box/byId` returns it: any box the indexer knows, and whether a tx
-/// spent it. Its own type, so the boxes of indexed blocks don't carry the flag.
+/// A box as `/blockchain/box/byId` returns it: any box the indexer knows, and the tx that
+/// spent it. Its own type, so the boxes of indexed blocks don't carry that id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxById {
     pub indexed: IndexedBox,
 
-    /// Whether `spentTransactionId` is set: `null` while unspent (node 6.0.8,
-    /// `ApiExtraCodecs.indexedBoxEncoder`, from `spendingTxIdOpt`). The id itself is not read,
-    /// and the field is required: a box without it can't be told unspent.
-    pub spent: bool,
+    /// `spentTransactionId`, the tx of a block that spent it: `null` while unspent (node 6.0.8,
+    /// `ApiExtraCodecs.indexedBoxEncoder`, from `spendingTxIdOpt`; the height of the spend is
+    /// not encoded). The field is required: a box without it can't be told unspent.
+    pub spent_by: Option<TxId>,
 }
 
 impl<'de> Deserialize<'de> for BoxById {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let read = NodeBox::deserialize(deserializer)?;
-        let spent = read
-            .spent
+        let mut read = NodeBox::<IgnoredAny, Option<TxId>>::deserialize(deserializer)?;
+        let spent_by = read
+            .spent_by
+            .take()
             .ok_or_else(|| D::Error::missing_field("spentTransactionId"))?;
-        Ok(Self { indexed: read.indexed()?, spent })
+        Ok(Self { indexed: read.indexed()?, spent_by })
     }
 }
 
@@ -212,9 +213,10 @@ impl<'de> Deserialize<'de> for BoxById {
 /// `clients::node::MempoolTransactionInput`).
 ///
 /// `P` is what is read of `spendingProof`: skipped unless a pool tx's input asks for it, since
-/// the indexer writes one on every box a tx spent.
+/// the indexer writes one on every box a tx spent. `S` is what is read of
+/// `spentTransactionId`, likewise: only [`BoxById`] has a use for the id.
 #[derive(Deserialize)]
-pub(crate) struct NodeBox<P = IgnoredAny> {
+pub(crate) struct NodeBox<P = IgnoredAny, S = IgnoredAny> {
     #[serde(rename = "boxId")]
     id: BoxId,
     #[serde(rename = "ergoTree")]
@@ -231,9 +233,14 @@ pub(crate) struct NodeBox<P = IgnoredAny> {
     transaction_id: Option<TxId>,
     #[serde(rename = "inclusionHeight")]
     inclusion_height: Option<u32>,
-    /// `None` if absent, else whether it is set.
-    #[serde(rename = "spentTransactionId", default, deserialize_with = "is_set")]
-    spent: Option<bool>,
+    /// `None` only if absent: a `null` is read as an `S`.
+    #[serde(
+        rename = "spentTransactionId",
+        default,
+        deserialize_with = "present",
+        bound(deserialize = "S: Deserialize<'de>")
+    )]
+    spent_by: Option<S>,
     #[serde(rename = "spendingProof")]
     pub(crate) spending_proof: Option<P>,
 }
@@ -248,10 +255,10 @@ impl std::fmt::Display for MissingField {
     }
 }
 
-impl<P> TryFrom<NodeBox<P>> for UTxO {
+impl<P, S> TryFrom<NodeBox<P, S>> for UTxO {
     type Error = MissingField;
 
-    fn try_from(b: NodeBox<P>) -> Result<Self, MissingField> {
+    fn try_from(b: NodeBox<P, S>) -> Result<Self, MissingField> {
         let need = MissingField;
         Ok(UTxO {
             id: b.id,
@@ -266,7 +273,7 @@ impl<P> TryFrom<NodeBox<P>> for UTxO {
     }
 }
 
-impl NodeBox {
+impl<P, S> NodeBox<P, S> {
     fn indexed<E: Error>(self) -> Result<IndexedBox, E> {
         let inclusion_height =
             (self.inclusion_height).ok_or_else(|| E::missing_field("inclusionHeight"))?;
@@ -275,8 +282,11 @@ impl NodeBox {
     }
 }
 
-fn is_set<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    Ok(Some(Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some()))
+/// Tells a `null` field from an absent one, which serde reads alike.
+fn present<'de, D: Deserializer<'de>, S: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<S>, D::Error> {
+    S::deserialize(deserializer).map(Some)
 }
 
 /// A transaction inside an [`IndexedBlock`]. Inputs are full boxes.

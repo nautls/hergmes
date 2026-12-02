@@ -94,7 +94,7 @@ pub trait NodeSource: Send + Sync {
         ids: &[BoxId],
     ) -> impl Future<Output = Result<Vec<UTxO>, NodeError>> + Send;
 
-    /// Any box the indexer knows, spent or not, and which. `None` if unknown.
+    /// Any box the indexer knows, spent or not, and the tx that spent it. `None` if unknown.
     fn indexed_box(
         &self,
         id: &BoxId,

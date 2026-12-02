@@ -80,7 +80,7 @@ fn box_shapes_read_the_same_box_in_one_pass() {
     let indexed: IndexedBox = serde_json::from_str(&text).unwrap();
     assert_eq!(indexed, IndexedBox { utxo, inclusion_height: height });
     let by_id: BoxById = serde_json::from_str(&text).unwrap();
-    assert_eq!(by_id, BoxById { indexed, spent: false });
+    assert_eq!(by_id, BoxById { indexed, spent_by: None });
 }
 
 #[test]

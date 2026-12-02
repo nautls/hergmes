@@ -367,9 +367,10 @@ mod shapes {
     #[test]
     fn box_by_id_unspent() {
         let found: BoxById = load("box_by_id_unspent");
-        assert!(!found.spent);
+        assert_eq!(found.spent_by, None);
         let found: BoxById = load("box_by_id_spent");
-        assert!(found.spent);
+        let raw: Value = load("box_by_id_spent");
+        assert_eq!(found.spent_by.unwrap().to_string(), raw["spentTransactionId"]);
     }
 
     /// Every refusal, recorded or hand-written, is the node's `400` with a message in
@@ -845,9 +846,9 @@ mod source {
             .await;
 
         let found = node.indexed_box(&spent).await.unwrap().unwrap();
-        assert_eq!((found.indexed.utxo.id, found.spent), (spent, true));
+        assert_eq!((found.indexed.utxo.id, found.spent_by.is_some()), (spent, true));
         let found = node.indexed_box(&unspent).await.unwrap().unwrap();
-        assert_eq!((found.indexed.utxo.id, found.spent), (unspent, false));
+        assert_eq!((found.indexed.utxo.id, found.spent_by), (unspent, None));
         assert_eq!(node.indexed_box(&unknown).await.unwrap(), None);
     }
 

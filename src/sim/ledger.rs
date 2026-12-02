@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     sim::chain::SimBlock,
-    types::ergo::{BoxId, GENESIS_PARENT_ID, HeaderId, IndexedBox, TokenId, UTxO},
+    types::ergo::{BoxId, GENESIS_PARENT_ID, HeaderId, IndexedBox, TokenId, TxId, UTxO},
 };
 
 /// A box as the ledger knows it.
@@ -33,6 +33,8 @@ pub struct Ledger {
     pub unspent: BTreeMap<BoxId, Entry>,
     /// Every box created along this chain, spent or not.
     pub all: HashMap<BoxId, Entry>,
+    /// The tx that spent each spent box along this chain.
+    pub spent_by: HashMap<BoxId, TxId>,
     /// Tokens minted along this chain, with their emission amount.
     pub tokens: HashMap<TokenId, u64>,
     next_index: u64,
@@ -46,6 +48,7 @@ impl Ledger {
             height: start_height - 1,
             unspent: BTreeMap::new(),
             all: HashMap::new(),
+            spent_by: HashMap::new(),
             tokens: HashMap::new(),
             next_index: 0,
         }
@@ -58,6 +61,7 @@ impl Ledger {
                 if self.unspent.remove(&input.id).is_none() {
                     panic!("tx {} spends box {}, which is not unspent", tx.id, input.id);
                 }
+                self.spent_by.insert(input.id, tx.id);
             }
             self.tokens.extend(tx.minted());
             for output in &tx.outputs {
@@ -89,6 +93,7 @@ impl Ledger {
             for input in &tx.inputs {
                 let entry = self.all[&input.id].clone();
                 self.unspent.insert(input.id, entry);
+                self.spent_by.remove(&input.id);
             }
         }
         self.tip = block.header.parent_id;

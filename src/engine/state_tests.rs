@@ -1631,8 +1631,8 @@ impl Harness {
             }
         }
 
-        // What the snapshot says of a box is the reference order's: spent if a tx spends it,
-        // else created if one creates it. Asked of every box the snapshot names, every
+        // What the snapshot says of a box is the reference order's: the tx creating it
+        // and the first one spending it. Without a snapshot, no answer. Asked of every box the snapshot names, every
         // confirmed one and an unknown one.
         let order = match &self.held {
             Some(txs) => sim::pending_order(&ids, txs),
@@ -1647,17 +1647,16 @@ impl Harness {
             let Reply::PoolBox(answer) = self.engine.query(Query::PoolBox(id)) else {
                 panic!("a pool box reply");
             };
-            let spent = order.iter().any(|tx| tx.inputs.iter().any(|b| b.id == id));
+            let spent_by = (order.iter())
+                .find(|tx| tx.inputs.iter().any(|b| b.id == id))
+                .map(|tx| tx.id);
             let created = order.iter().flat_map(|tx| &tx.outputs).find(|b| b.id == id);
-            let expected = match (spent, created) {
-                (true, _) => Some(PoolBox::Spent),
-                (false, Some(b)) => Some(PoolBox::Created(Arc::new(b.clone()))),
-                (false, None) => None,
-            };
+            let expected = (self.held.is_some())
+                .then(|| PoolBox { created: created.map(|b| Arc::new(b.clone())), spent_by });
             assert_eq!(answer, expected, "pool box {id}");
-            if spent && created.is_some() {
+            if spent_by.is_some() && created.is_some() {
                 self.seen.insert("pool box created and spent in the pool");
-            } else if spent {
+            } else if spent_by.is_some() {
                 self.seen.insert("pool box spends a confirmed box");
             } else if created.is_some() {
                 self.seen.insert("pool box created");

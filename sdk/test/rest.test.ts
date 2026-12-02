@@ -179,11 +179,14 @@ describe(`the REST routes against the oracle (SEED=${String(SEED)})`, () => {
           }
         }
 
-        // A box by id is one item of what is spendable: a confirmed one and a pending output.
+        // An unspent box by id is one item of what is spendable: a confirmed one and a pending
+        // output.
         const confirmedBox = now.find((box) => box.inclusionHeight !== undefined);
         const pendingBox = now.find((box) => box.inclusionHeight === undefined);
         for (const box of [confirmedBox, pendingBox]) {
-          if (box) expect(await client.box(box.boxId), keyContext).toEqual(box);
+          if (box) {
+            expect(await client.box(box.boxId), keyContext).toEqual({ ...box, spentBy: null });
+          }
         }
         // A pending tx by id spends and creates what it does for the key, in the wire shape.
         for (const pending of expected.pending) {
@@ -204,8 +207,15 @@ describe(`the REST routes against the oracle (SEED=${String(SEED)})`, () => {
         }
         const spentByPool = expected.pending.flatMap((tx) => tx.spent)[0];
         if (spentByPool) {
-          const error = await rejection(client.box(spentByPool));
-          expect(error, keyContext).toMatchObject({ status: 404, code: "box_not_found" });
+          // Either side of a double spend can be the one named.
+          const spenders = expected.pending.filter((tx) => tx.spent.includes(spentByPool));
+          const { boxId, spentBy } = await client.box(spentByPool);
+          expect(boxId, keyContext).toBe(spentByPool);
+          expect(spentBy?.pending, keyContext).toBe(true);
+          expect(
+            spenders.map((tx) => tx.txId),
+            keyContext,
+          ).toContain(spentBy?.transactionId);
         }
       }
     }
