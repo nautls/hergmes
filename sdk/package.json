@@ -1,6 +1,6 @@
 {
   "name": "@hergmes/sdk",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": false,
   "description": "Client for the hergmes relay: realtime, mempool-aware boxes and balances on Ergo.",
   "repository": {
