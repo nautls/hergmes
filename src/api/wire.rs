@@ -295,16 +295,34 @@ impl Serialize for HeadersBody<'_> {
     }
 }
 
-/// `GET /v1/boxes/{boxId}`: the box alone, as one item of a spendable view, so a pending
-/// one has no `inclusionHeight`. No `asOf`: a confirmed box carries its own height.
+/// `GET /v1/boxes/{boxId}`: the box alone, in the shape of a spendable view's items, so a
+/// pending one has no `inclusionHeight`, and `spentBy`. That is always present, `null` while
+/// the box is unspent, so a client can't take a spent box for a spendable one by a field it
+/// did not get. No `asOf`: a confirmed box carries its own height.
 pub struct BoxBody<'a>(pub &'a FoundBox);
 
 impl Serialize for BoxBody<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let found = self.0;
-        WireBox { utxo: &found.utxo, inclusion_height: found.inclusion_height }
-            .serialize(serializer)
+        let fields = BOX_FIELDS + usize::from(found.inclusion_height.is_some()) + 1;
+        let mut s = serializer.serialize_struct("Box", fields)?;
+        box_fields(&mut s, &found.utxo)?;
+        if let Some(height) = found.inclusion_height {
+            s.serialize_field("inclusionHeight", &height)?;
+        }
+        let spent_by = (found.spent_by.as_ref())
+            .map(|s| WireSpentBy { transaction_id: &s.tx_id, pending: s.pending });
+        s.serialize_field("spentBy", &spent_by)?;
+        s.end()
     }
+}
+
+/// The tx spending a box: in the pool if `pending`, else in a block.
+#[derive(Serialize)]
+struct WireSpentBy<'a> {
+    #[serde(rename = "transactionId")]
+    transaction_id: &'a TxId,
+    pending: bool,
 }
 
 /// `GET /v1/mempool/transactions/{txId}`: Fleet's `SignedTransaction`, its inputs also the

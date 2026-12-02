@@ -35,6 +35,15 @@ export type ConfirmedBox = Box<string> & { inclusionHeight: number };
 /** A box with the pool applied: a mempool output has no `inclusionHeight`. */
 export type PoolBox = Box<string> & { inclusionHeight?: number };
 
+/** The tx that spends a box. A `pending` one is in the mempool: it can be dropped or replaced. */
+export interface SpentBy {
+  transactionId: string;
+  pending: boolean;
+}
+
+/** A box by id, spent or not: a tx can spend it only while `spentBy` is `null`. */
+export type BoxById = PoolBox & { spentBy: SpentBy | null };
+
 /** A page of a key's unspent boxes, pinned to `asOf`; `nextCursor` is `null` on the last. */
 export interface BoxPage {
   asOf: BlockRef;

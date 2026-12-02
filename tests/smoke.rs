@@ -21,7 +21,9 @@ use std::{
 
 use hergmes::{
     adapters::{BoxCache, BoxFetcher, Follower, TokenChecker, loader::Loader},
-    api::{ApiError, Balances, Boxes, History, Pages, Refusal, Tokens, Transactions, pages},
+    api::{
+        ApiError, Balances, Boxes, FoundBox, History, Pages, Refusal, Tokens, Transactions, pages,
+    },
     clients::NodeClient,
     engine::{BlockRef, Engine, StoredBox, Totals, TrackingKey},
     runtime::{self, Handle},
@@ -275,7 +277,8 @@ async fn an_address_an_nft_and_a_small_supply_token_are_tracked_and_served() {
     panic!("the tip moved between the pages and the balance {ATTEMPTS} times");
 }
 
-/// A box read by id is the one the address's page served, and an unknown id is not found.
+/// A box read by id is the one the address's page served, the fixtures' spent box is served
+/// with the tx that spent it, and an unknown id is not found.
 /// Garbage hex checked without a broadcast is `unparseable` from the node: not the signed tx
 /// of the fixtures, whose input is spent sooner or later, which would turn the answer
 /// `invalid`.
@@ -285,23 +288,21 @@ async fn a_box_by_id_and_a_garbage_tx_check() {
     let relay = Relay::start().await;
     let (_, address) = address();
     let boxes = boxes_of(&relay, &address).await;
-    // A box a pool tx spends is not found, so the first of a few that is found counts.
-    let mut served = 0;
+    assert!(!boxes.is_empty(), "the address has no box to read by id");
+    // Spent since its page or not, a box is served.
     for b in boxes.iter().take(5) {
-        match relay.boxes.by_id(&relay.engine, &b.utxo.id).await {
-            Ok(found) => {
-                assert_eq!(*found.utxo, *b.utxo);
-                assert_eq!(found.inclusion_height, Some(b.inclusion_height));
-                served += 1;
-            }
-            Err(ApiError::BoxNotFound) => println!("{} is spent since its page", b.utxo.id),
-            Err(error) => panic!("{error}"),
-        }
+        let found = box_by_id(&relay, &b.utxo.id).await.unwrap();
+        assert_eq!(*found.utxo, *b.utxo);
+        assert_eq!(found.inclusion_height, Some(b.inclusion_height));
     }
-    assert!(served > 0, "no box of the page was served by id");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/box_by_id_spent.json");
+    let recorded: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let spent: BoxId = recorded["boxId"].as_str().unwrap().parse().unwrap();
+    let spent_by = box_by_id(&relay, &spent).await.unwrap().spent_by.unwrap();
+    assert_eq!(spent_by.tx_id.to_string(), recorded["spentTransactionId"]);
+    assert!(!spent_by.pending);
     let unknown: BoxId = "ab".repeat(32).parse().unwrap();
-    let error = relay.boxes.by_id(&relay.engine, &unknown).await;
-    assert_eq!(error.unwrap_err(), ApiError::BoxNotFound);
+    assert_eq!(box_by_id(&relay, &unknown).await, Err(ApiError::BoxNotFound));
 
     match relay.transactions.submit("deadbeef", false).await {
         Err(ApiError::TransactionRejected { reason: Refusal::Unparseable, message }) => {
@@ -346,6 +347,17 @@ async fn token_metadata_is_the_nodes_token_by_id() {
         assert_eq!(description, node["description"].as_str().unwrap());
         assert_eq!(i64::from(decimals), node["decimals"].as_i64().unwrap());
     }
+}
+
+/// The box by id, asked again while the relay has no mempool snapshot.
+async fn box_by_id(relay: &Relay, id: &BoxId) -> Result<FoundBox, ApiError> {
+    for _ in 0..ATTEMPTS {
+        match relay.boxes.by_id(&relay.engine, id).await {
+            Err(ApiError::NotReady { retry_after }) => sleep(retry_after).await,
+            answer => return answer,
+        }
+    }
+    panic!("the relay had no mempool snapshot {ATTEMPTS} times");
 }
 
 async fn boxes_of(relay: &Relay, key: &TrackingKey) -> Vec<StoredBox> {

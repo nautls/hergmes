@@ -169,6 +169,11 @@ the route's JSON as it came, amounts as base-10 strings:
 | `submitTransaction(tx, { broadcast })` | `POST /v1/transactions`                       |
 | `mempoolTransaction(txId)`             | `GET /v1/mempool/transactions/{txId}`         |
 
+`box` answers spent boxes too: a tx can spend the box only while its `spentBy` is `null`.
+Otherwise `spentBy` has the spending tx's `transactionId`, and `pending` while that tx is in the
+mempool. For about a second after a chain reorganization the relay has no mempool view and answers
+`not_ready` for any box a block has not spent, which the client retries.
+
 `tokens` answers the metadata of the tokens the relay knows among `ids`, leaving out the others;
 more than 100 ids take a request per 100, one after another. A token whose mint is still in the
 mempool has `pending: true`. Don't cache it: the mint can be dropped, or replaced by one of the

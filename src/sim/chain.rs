@@ -1168,10 +1168,10 @@ impl Chain {
             .collect()
     }
 
-    /// Any box the indexer has seen created, spent or not, and which.
+    /// Any box the indexer has seen created, spent or not, and the tx that spent it.
     pub fn indexed_box(&self, id: &BoxId) -> Option<BoxById> {
         let indexed = self.indexer.all.get(id).map(Entry::to_indexed)?;
-        Some(BoxById { indexed, spent: !self.indexer.unspent.contains_key(id) })
+        Some(BoxById { indexed, spent_by: self.indexer.spent_by.get(id).copied() })
     }
 
     /// The indexer's txs that spend from or pay to `ergo_tree`, newest first, skipping the

@@ -240,21 +240,24 @@ impl Mempool {
         self.snapshot.as_ref().map(|s| (s.txs.clone(), s.observed))
     }
 
-    /// What the snapshot in use says of box `id`, over the txs valid at the tip: spent if one
-    /// spends it, which wins over a tx creating it. A scan of the snapshot, as the node's own
-    /// read of a pool box is (`UtxoStateReader.withUnconfirmedTransactions`).
+    /// What the snapshot in use says of box `id`, over the txs valid at the tip; `None` without
+    /// a snapshot. A scan of it, as the node's own read of a pool box is
+    /// (`UtxoStateReader.withUnconfirmedTransactions`). It ends at the tx spending the box: the
+    /// order is topological, so the tx creating it came before.
     pub fn pool_box(&self, id: &BoxId) -> Option<PoolBox> {
         let s = self.snapshot.as_ref()?;
         let mut created = None;
+        let mut spent_by = None;
         for tx in s.order.iter().map(|&i| &s.txs[i]) {
             if tx.inputs.iter().any(|b| b.id == *id) {
-                return Some(PoolBox::Spent);
+                spent_by = Some(tx.id);
+                break;
             }
             if created.is_none() {
                 created = tx.outputs.iter().find(|b| b.id == *id);
             }
         }
-        created.map(|b| PoolBox::Created(Arc::new(b.clone())))
+        Some(PoolBox { created: created.map(|b| Arc::new(b.clone())), spent_by })
     }
 
     /// Tx `id` if the snapshot in use has it among the txs valid at the tip; `None` without
@@ -276,6 +279,9 @@ impl Mempool {
         };
         let mut wanted: HashSet<TokenId> = ids.iter().copied().collect();
         let mut mints = Vec::new();
+        // Collected before any lookup, not read in the loop below: with the pool out of the CPU's
+        // caches, reading the ids between lookups made a miss about seven times slower
+        // (`examples/mintbench.rs`, 42 to 310 us), likely as the reads no longer overlap.
         let firsts: Vec<(TokenId, usize)> = (s.order.iter())
             .filter_map(|&i| Some((s.txs[i].inputs.first()?.id, i)))
             .collect();

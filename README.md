@@ -140,7 +140,7 @@ To track more, raise `max_tracked_units` and `box_cache_mb` together, then watch
 | `GET /v1/addresses/{address}/boxes/spendable` |                   | An address's spendable boxes, mempool applied     |
 | `GET /v1/addresses/{address}/balance`         |                   | Confirmed balance, pending change, and `used`     |
 | `GET /v1/addresses/{address}/transactions`    | `limit`, `cursor` | Tx history, newest first, pending on top          |
-| `GET /v1/boxes/{boxId}`                       |                   | One box, if a tx can spend it now                 |
+| `GET /v1/boxes/{boxId}`                       |                   | One box, spent or not, and the tx that spends it  |
 | `GET /v1/headers`                             | `limit`           | The last block headers, newest first, for signing |
 | `GET /v1/parameters`                          |                   | The chain parameters, as in the node's `/info`    |
 | `GET /v1/tokens/metadata`                     | `ids` (required)  | Mint tx, emission, standard, EIP-4 metadata       |
@@ -175,6 +175,14 @@ Responses:
 - `/boxes/spendable` is a one-shot view for stateless clients: confirmed boxes minus those
   pending txs spend, plus those they create. To follow an address live, use `/boxes` and the
   WebSocket.
+- `/boxes/{boxId}` adds `spentBy`: `null` while a tx can spend the box, else
+  `{ "transactionId": "...", "pending": true }`. `pending` means the spending tx is still in the
+  mempool, so it can be dropped or replaced; `false` means it is in a block. A box that is itself
+  pending has no `inclusionHeight`. `404 box_not_found` means no block or pending tx has the box.
+  Both are as of the relay's view: until it applies a new block, a pending box the block confirms
+  still shows as pending, even if the block also spends it. For about a second after a chain
+  reorganization the relay has no mempool view, and answers `503 not_ready` for any box a block
+  has not spent.
 - A pending tx is Fleet's `SignedTransaction`, each input also the box it spends. A tx just
   sent is found once the relay's mempool poll sees it. A tx sent through the relay has that
   poll come right after the node takes it; others wait for the next. Usually within a second or

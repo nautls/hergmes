@@ -96,9 +96,8 @@ pub enum Query {
     /// Full boxes the ring buffer holds, for the box fetcher. Ids it does not hold are left
     /// out.
     Boxes(Vec<BoxId>),
-    /// What the snapshot in use says of one box, for a read of a box by id: `None` if no tx
-    /// of it spends or creates the box, or there is none. Its txs are the ones the overlay
-    /// uses, valid at the tip. Not activity for any key.
+    /// What the snapshot in use says of one box, for a read of a box by id. Its txs are the
+    /// ones the overlay uses, valid at the tip. Not activity for any key.
     PoolBox(BoxId),
     /// One tx of the snapshot in use, among the txs the overlay uses, valid at the tip. Not
     /// activity for any key.
@@ -135,6 +134,7 @@ pub enum Reply {
     Capacity(Option<Capacity>),
     Chain(Vec<ChainLink>),
     Boxes(Vec<Arc<UTxO>>),
+    /// `None` without a snapshot in use, so a box can't be said to be pending, or unspent.
     PoolBox(Option<PoolBox>),
     /// `None` without a snapshot in use, so a tx can't be said to be pending or not; `Some`
     /// of the tx if the snapshot has it.
@@ -147,13 +147,15 @@ pub enum Reply {
     Stats(Stats),
 }
 
-/// A box the mempool snapshot spends or creates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PoolBox {
-    /// A pool tx spends it, confirmed or created by another pool tx: it can't be spent now.
-    Spent,
-    /// A pool tx creates it and none spends it: spendable now, but pending.
-    Created(Arc<UTxO>),
+/// What the mempool snapshot says of a box. One a pool tx creates and another spends has both
+/// fields, and one no pool tx names has neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolBox {
+    /// The box, if a pool tx creates it: it is pending, and the indexer does not have it.
+    pub created: Option<Arc<UTxO>>,
+    /// The pool tx that spends it. Of both sides of a double spend, the first in canonical
+    /// order.
+    pub spent_by: Option<TxId>,
 }
 
 /// A token a tx of the mempool snapshot mints.

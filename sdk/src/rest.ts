@@ -9,7 +9,7 @@ import type {
   Key,
   ChainParameters,
   MempoolTransaction,
-  PoolBox,
+  BoxById,
   Status,
   Submitted,
   Spendable,
@@ -123,15 +123,19 @@ export class RestClient {
     return this.#get("v1/headers", { limit: options.limit }, options);
   }
 
-  /** A box a tx can spend now: confirmed, or a mempool output. */
-  box(boxId: string, options: RequestOptions = {}): Promise<PoolBox> {
+  /**
+   * A box, confirmed or a mempool output, spent or not: check that `spentBy` is `null` before
+   * spending it.
+   */
+  box(boxId: string, options: RequestOptions = {}): Promise<BoxById> {
     return this.#get(`v1/boxes/${encodeURIComponent(boxId)}`, {}, options);
   }
 
   /**
    * The metadata of the tokens among `ids` the relay knows, in their order and each once in any
-   * case; unknown ids are left out. A token minted in the mempool only is `pending`. Over 100 ids are asked 100 per request, one
-   * request after another, and answered as one list. No ids make no request.
+   * case; unknown ids are left out. A token minted in the mempool only is `pending`. Over 100
+   * ids are asked 100 per request, one request after another, and answered as one list. No ids
+   * make no request.
    */
   async tokens(ids: readonly string[], options: RequestOptions = {}): Promise<TokenList> {
     // Lowercased as the relay reads them, so one token named in two cases is asked once.

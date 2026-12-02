@@ -226,9 +226,9 @@ fn indexed_box_returns_spent_boxes() {
     let sim = SimChain::new(chain);
 
     let spent = ready(sim.indexed_box(&source)).unwrap().unwrap();
-    assert_eq!((spent.indexed.inclusion_height, spent.spent), (start, true));
+    assert_eq!((spent.indexed.inclusion_height, spent.spent_by), (start, Some(tx.id)));
     let unspent = ready(sim.indexed_box(&tx.outputs[0].id)).unwrap().unwrap();
-    assert!(!unspent.spent);
+    assert_eq!(unspent.spent_by, None);
     assert!(ready(sim.indexed_box(&Digest([7; 32]))).unwrap().is_none());
 }
 

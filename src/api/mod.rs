@@ -40,7 +40,7 @@ pub mod wire;
 pub mod ws;
 
 pub use balances::{AddressBalance, Balances};
-pub use boxes::{Boxes, FoundBox};
+pub use boxes::{Boxes, FoundBox, SpentBy};
 pub use cursor::Cursor;
 pub use headers::{Headers, HeadersPage};
 pub use history::{History, HistoryPage};
@@ -88,8 +88,8 @@ pub enum ApiError {
     OriginNotAllowed,
     #[error("the indexer does not know this token")]
     UnknownToken,
-    /// Spent, by a block or a pool tx, or unknown: no tx can spend it now.
-    #[error("no unspent box has this id")]
+    /// In neither the pool nor a block. A spent box is found.
+    #[error("no box has this id")]
     BoxNotFound,
     /// Not in the relay's pool snapshot, among the txs valid at its tip: confirmed, dropped,
     /// unknown, or sent too recently for the relay's last mempool poll.
