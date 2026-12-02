@@ -417,6 +417,55 @@ fn a_pool_tx_is_read_only_while_valid_at_the_tip() {
     assert_eq!(mempool.pool_tx(&digest(50)), Some(None), "input spent by a block");
 }
 
+/// A token is minted by the tx whose first input has its id, wherever its outputs hold it: the
+/// units summed, the first box holding it the minting one. Not by one that has that input
+/// second, or only moves the token, or is not valid at the tip.
+#[test]
+fn a_pool_mint_is_read_as_the_indexer_reads_one() {
+    let mut mempool = Mempool::default();
+    let ids = [1, 2, 3, 9].map(digest);
+    assert_eq!(mempool.pool_mints(&ids), [], "no snapshot");
+
+    // Mints token 1 in its last two outputs. Box 2 is its second input, so token 2 is no mint,
+    // though the node would refuse the tx for it.
+    let inputs = vec![utxo(1, 0, OWNER, &[]), utxo(2, 0, OTHER, &[])];
+    let outputs = vec![
+        utxo(11, 10, OWNER, &[(9, 4), (2, 1)]),
+        utxo(12, 10, OWNER, &[(9, 1), (1, 5)]),
+        utxo(13, 10, OTHER, &[(1, 7)]),
+    ];
+    let minting = outputs[1].clone();
+    let mint = tx(10, inputs, outputs);
+    // Moves token 1 on, which comes after its mint.
+    let moved = tx(5, vec![minting.clone()], vec![utxo(6, 5, OTHER, &[(1, 5)])]);
+    // Would mint token 3, but box 3 is neither confirmed nor created in the pool.
+    let unresolved = tx(20, vec![utxo(3, 0, OWNER, &[])], vec![utxo(21, 20, OWNER, &[(3, 1)])]);
+    let txs = snapshot(vec![moved, unresolved, mint]);
+    mempool.apply_snapshot(txs, at(1), Some(at(1)), confirmed);
+    let expected = [PoolMint { id: digest(1), emission: 12, minting }];
+    assert_eq!(mempool.pool_mints(&ids), expected);
+    assert_eq!(mempool.pool_mints(&ids[1..]), [], "only the ids asked for");
+
+    let mined = HashSet::from([digest(10)]);
+    mempool.block_applied(at(2), &mined, &HashSet::new(), confirmed);
+    assert_eq!(mempool.pool_mints(&ids), [], "mined by a block");
+}
+
+/// Both sides of a double spend can be listed, and only one may mint: that one is found
+/// whatever its place, and of two that mint, the first in canonical order.
+#[test]
+fn a_double_spent_mint_is_the_first_that_mints() {
+    let mut mempool = Mempool::default();
+    let mint = |id: u8, units: u64| {
+        tx(id, vec![utxo(1, 0, OWNER, &[])], vec![utxo(id + 1, id, OWNER, &[(1, units)])])
+    };
+    let txs = snapshot(vec![mint(50, 5), mint(30, 3), pay(10, (1, OWNER), OTHER)]);
+    mempool.apply_snapshot(txs, at(1), Some(at(1)), confirmed);
+    let mints = mempool.pool_mints(&[digest(1)]);
+    assert_eq!(mints.len(), 1);
+    assert_eq!((mints[0].emission, mints[0].minting.id), (3, digest(31)));
+}
+
 #[test]
 fn an_empty_overlay_is_not_sent_until_it_was_not_empty() {
     let mut mempool = Mempool::default();

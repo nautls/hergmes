@@ -164,7 +164,9 @@ Parameters:
 - **`ids`** is a comma-separated list of up to 100 token ids:
   `/v1/tokens/metadata?ids=<id1>,<id2>`. Each token has its `mintingTxId`, `emission` and the
   `standard` its mint follows, `eip-4` or `none`; an `eip-4` token's name, description,
-  decimals and asset are under `metadata`.
+  decimals and asset are under `metadata`. A token whose mint is still in the mempool has
+  `pending: true`: don't keep it, since the mint can be dropped, or replaced by one of the same
+  id with other metadata. It can be missing for a moment after a chain reorganization.
 - **`broadcast=false`** makes the node only validate the tx, without sending it. Default `true`.
 
 Responses:

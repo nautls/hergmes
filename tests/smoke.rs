@@ -323,7 +323,11 @@ async fn token_metadata_is_the_nodes_token_by_id() {
         .map(|s| manifest()["samples"][s].as_str().unwrap().to_owned())
         .collect();
     let asked = format!("{},{},{}", ids[0], "ab".repeat(32), ids[1..].join(","));
-    let served = relay.tokens.metadata(Some(&asked)).await.unwrap();
+    let served = relay
+        .tokens
+        .metadata(&relay.engine, Some(&asked))
+        .await
+        .unwrap();
     assert_eq!(served.len(), ids.len());
     for (token, id) in served.iter().zip(&ids) {
         let node = relay.get(&format!("/blockchain/token/byId/{id}")).await;

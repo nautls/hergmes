@@ -232,7 +232,7 @@ fn a_history_page() {
 
 /// A token's EIP-4 fields are under its `metadata`, only for an EIP-4 token, and the asset's
 /// each left out when absent: the asset type as its name, the artwork hash in hex, the links
-/// as they are.
+/// as they are. Only a token whose mint is pending says so.
 #[test]
 fn a_token_has_its_eip4_fields_only_under_eip4() {
     let token = |standard| {
@@ -241,6 +241,7 @@ fn a_token_has_its_eip4_fields_only_under_eip4() {
             minting_tx_id: digest(2),
             emission: ABOVE_2_53,
             standard,
+            pending: false,
         })
     };
     let eip4 = |asset: Option<Asset>| {
@@ -287,6 +288,20 @@ fn a_token_has_its_eip4_fields_only_under_eip4() {
             c = common,
             f = fields,
             hash = hex(3),
+        )
+    );
+
+    let pending = [Standard::None, eip4(None)]
+        .map(|standard| Arc::new(TokenMetadata { pending: true, ..(*token(standard)).clone() }));
+    assert_eq!(
+        json(TokensBody(&pending)),
+        format!(
+            concat!(
+                r#"{{"items":[{{{c},"standard":"none","pending":true}},"#,
+                r#"{{{c},"standard":"eip-4","metadata":{{{f}}},"pending":true}}]}}"#,
+            ),
+            c = common,
+            f = fields,
         )
     );
 }

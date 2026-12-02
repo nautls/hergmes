@@ -135,6 +135,7 @@ impl Message {
                 Query::Boxes(_) => "query_boxes",
                 Query::PoolBox(_) => "query_pool_box",
                 Query::PoolTx(_) => "query_pool_tx",
+                Query::PoolMints(_) => "query_pool_mints",
                 Query::MempoolSnapshot => "query_mempool",
                 Query::CatchUp { .. } => "query_catch_up",
                 Query::Stats => "query_stats",
