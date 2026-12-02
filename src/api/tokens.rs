@@ -34,8 +34,8 @@ const BOX_READS: usize = 8;
 /// 4096 bytes (`SigmaConstants.MaxBoxSize`), so one token weighs from about 500 bytes to about
 /// 4.6 KB: weighing by bytes keeps the budget true where a count would be off by up to nine
 /// times. A typical token weighs about 550 bytes, most of it the entry's overhead, and an NFT
-/// with its links about 750, so this keeps 5,500 to 7,500.
-pub const CACHE_BUDGET: u64 = 4 << 20;
+/// with its links about 750, so this keeps 22,000 to 30,000.
+pub const CACHE_BUDGET: u64 = 16 << 20;
 
 pub struct Tokens<S> {
     source: S,
