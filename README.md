@@ -22,6 +22,12 @@ An Ergo node with:
 - a **UTXO state** (`stateType = "utxo"`, the default): in digest mode the node resolves no
   mempool inputs.
 
+Address histories with huge transactions (airdrops to thousands of addresses) are slow on a node
+without the filters of [ergoplatform/ergo#2964](https://github.com/ergoplatform/ergo/pull/2964),
+which no release has yet: a page can take 10 seconds or more, against about 0.1 with them. The relay
+asks for them, and a node that doesn't know them sends every box of every transaction, up to tens of
+megabytes a page.
+
 ## Install
 
 Each [release](https://github.com/nautls/hergmes/releases) has a Linux binary for `x86_64` and
@@ -152,11 +158,11 @@ Parameters:
 
 - **`limit`** is how many items a page holds:
 
-  | Route           | Default | Max  |
-  | --------------- | ------- | ---- |
-  | box pages       | 500     | 1000 |
-  | `/transactions` | 25      | 100  |
-  | `/headers`      | 10      | 10   |
+    | Route           | Default | Max  |
+    | --------------- | ------- | ---- |
+    | box pages       | 500     | 1000 |
+    | `/transactions` | 25      | 100  |
+    | `/headers`      | 10      | 10   |
 
 - **`cursor`** fetches the next page: pass the previous response's `nextCursor`. Leave it out for
   the first page; `nextCursor: null` means there are no more (a short page can still have a

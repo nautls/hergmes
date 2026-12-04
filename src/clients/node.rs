@@ -16,14 +16,6 @@ use crate::{
     },
 };
 
-/// The wait for one page of an address's history, above the client's 30 s. The node sends
-/// every box of every tx in full, and one airdrop tx to thousands of addresses is in each
-/// recipient's history: 25 txs of a P2PK wallet were 22,574 boxes and 23 MB, which the node
-/// took 10 to 16 s to send. Under nginx's default `proxy_read_timeout` (60 s) and Cloudflare's
-/// 100 s, so a slow page still reaches the client as the relay's own error rather than the
-/// proxy's.
-pub const HISTORY_TIMEOUT: Duration = Duration::from_secs(55);
-
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     #[error(transparent)]
@@ -366,8 +358,14 @@ impl NodeSource for NodeClient {
     }
 
     /// The address goes in the body, as for `/blockchain/balance`: a P2S address can be
-    /// thousands of characters. An address the indexer has never seen is an empty page. Waits
-    /// up to [`HISTORY_TIMEOUT`], not the client's timeout.
+    /// thousands of characters. An address the indexer has never seen is an empty page.
+    ///
+    /// `relevantInputs` and `relevantOutputs` (ergoplatform/ergo#2964,
+    /// `IndexedErgoAddress.retrieveTxs`) ask for only the address's own boxes of each tx, and
+    /// the fee outputs. No released node has them yet: node 6.0.8 ignores them
+    /// (`BlockchainApiRoute.getTxsByAddressR` reads only the paging) and sends every box. That
+    /// is right but slow, and can be large: one airdrop tx to thousands of addresses is in each
+    /// recipient's history, and 25 txs of a P2PK wallet were 22,574 boxes and 23 MB.
     #[tracing::instrument(skip(self))]
     async fn address_transactions(
         &self,
@@ -379,8 +377,8 @@ impl NodeSource for NodeClient {
         let request = self
             .post("blockchain/transaction/byAddress")
             .query(&[("offset", offset), ("limit", limit)])
-            .json(&address)
-            .timeout(HISTORY_TIMEOUT);
+            .query(&[("relevantInputs", true), ("relevantOutputs", true)])
+            .json(&address);
         fetch(request).await
     }
 

@@ -313,7 +313,8 @@ pub struct AddressTransactions {
 }
 
 /// A tx of an address's history, with only what a summary for the address reads: the node
-/// sends full indexed boxes on both sides, and the relay keeps their amounts.
+/// sends full indexed boxes on both sides, and the relay keeps their amounts. The boxes are the
+/// address's own and the fee outputs, or all of the tx's from a node that does not filter them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AddressTransaction {
     pub id: TxId,

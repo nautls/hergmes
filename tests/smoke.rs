@@ -439,6 +439,7 @@ async fn an_addresss_whole_history_pages_to_its_balance() {
         let before = relay.node_tip().await;
         let mut confirmed: Vec<TxId> = Vec::new();
         let mut sum = (0i128, BTreeMap::<TokenId, i128>::new());
+        let mut fees = 0;
         let (mut cursor, mut pages, mut stalled) = (None::<String>, 0, 0);
         loop {
             let limit = Some(hergmes::api::history::MAX_LIMIT);
@@ -463,6 +464,7 @@ async fn an_addresss_whole_history_pages_to_its_balance() {
             assert!(stalled < 3, "three pages in a row served no confirmed tx");
             for item in page.items.iter().filter(|item| item.included.is_some()) {
                 confirmed.push(item.tx_id);
+                fees += usize::from(item.fee.is_some());
                 sum.0 += item.delta.nano_ergs;
                 for (id, amount) in &item.delta.tokens {
                     *sum.1.entry(*id).or_default() += amount;
@@ -488,6 +490,8 @@ async fn an_addresss_whole_history_pages_to_its_balance() {
         assert!(pages >= 3, "the history spans pages: {pages}");
         let distinct: HashSet<&TxId> = confirmed.iter().collect();
         assert_eq!(distinct.len(), confirmed.len(), "no tx twice");
+        // The relay asks for only the address's own boxes; the fee outputs must still come.
+        assert!(fees > 0, "no tx has a fee: the node left out the fee outputs");
         assert_eq!(confirmed.len() as u64, listed["total"].as_u64().unwrap(), "every tx listed");
         sum.1.retain(|_, amount| *amount != 0);
         let expected = balance

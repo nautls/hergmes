@@ -925,13 +925,15 @@ mod source {
     }
 
     #[tokio::test]
-    async fn address_transactions_post_the_trees_address_with_offset_and_limit() {
+    async fn address_transactions_post_the_trees_address_and_ask_for_its_own_boxes() {
         let (server, node) = node().await;
         Mock::given(method("POST"))
             .and(path("/blockchain/transaction/byAddress"))
             .and(body_json(sample("address")))
             .and(query_param("offset", "1"))
             .and(query_param("limit", "2"))
+            .and(query_param("relevantInputs", "true"))
+            .and(query_param("relevantOutputs", "true"))
             .respond_with(recorded("transactions_by_address_offset"))
             .expect(1)
             .mount(&server)
@@ -943,30 +945,6 @@ mod source {
             .unwrap();
         assert_eq!(page.items.len(), 2);
         assert!(page.total > 2);
-    }
-
-    /// The history call waits past the client's own timeout, which still bounds the rest.
-    #[tokio::test]
-    async fn address_transactions_wait_past_the_clients_timeout() {
-        let server = MockServer::start().await;
-        let slow = |name: &str| recorded(name).set_delay(std::time::Duration::from_millis(400));
-        Mock::given(path("/blockchain/transaction/byAddress"))
-            .respond_with(slow("transactions_by_address_offset"))
-            .mount(&server)
-            .await;
-        Mock::given(path("/info"))
-            .respond_with(slow("info"))
-            .mount(&server)
-            .await;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(200))
-            .build()
-            .unwrap();
-        let node = NodeClient::new(client, &server.uri(), Network::Mainnet);
-
-        assert!(node.info().await.is_err(), "the client's timeout");
-        let page = node.address_transactions(&sample_tree(), 1, 2).await;
-        assert_eq!(page.unwrap().items.len(), 2);
     }
 
     #[tokio::test]
