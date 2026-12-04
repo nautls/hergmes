@@ -1140,12 +1140,12 @@ impl Harness {
         let Reply::Spendable(reply) = self.engine.query(query) else {
             panic!("a spendable reply");
         };
-        let (tip, now) = (self.tip(), self.now);
         let Some(model) = self.keys.get_mut(key).filter(|m| !m.balance_only) else {
             assert_eq!(reply, None);
             return;
         };
-        model.last_seen = now;
+        model.last_seen = self.now;
+        let tip = self.tip();
         let (mut confirmed, pending) = self.reference_spendable(key);
         let total = confirmed.len() + pending.len();
         let held = self.engine.keys[&self.engine.ids[key]].boxes.len();
