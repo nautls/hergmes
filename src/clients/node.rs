@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::Duration};
 
 use reqwest::{RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, de::DeserializeOwned};
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::{
     clients::source::{NodeSource, Page},
@@ -190,11 +190,45 @@ impl NodeClient {
         Self { http_client, base_url: base_url.trim_end_matches('/').to_string(), network }
     }
 
-    /// Builds a client for the network the node reports.
-    pub async fn connect(http_client: reqwest::Client, base_url: &str) -> Result<Self, NodeError> {
+    /// Builds a client for the network the node reports, in one try.
+    async fn connect_once(http_client: reqwest::Client, base_url: &str) -> Result<Self, NodeError> {
         let mut client = Self::new(http_client, base_url, Network::Mainnet);
         client.network = client.info().await?.network.parse()?;
         Ok(client)
+    }
+
+    /// Builds a client for the network the node reports, retrying while the node is still
+    /// starting (connection refused, timeout or `503`). Unbounded: systemd's start timeout
+    /// bounds it.
+    pub async fn connect(
+        http_client: reqwest::Client,
+        base_url: &str,
+        retry: Duration,
+    ) -> Result<Self, NodeError> {
+        let mut waited = false;
+        loop {
+            let error = match Self::connect_once(http_client.clone(), base_url).await {
+                Ok(client) => {
+                    if waited {
+                        info!("The node answered");
+                    }
+                    return Ok(client);
+                }
+                Err(error) => error,
+            };
+            let wait = match &error {
+                NodeError::HttpError(e) if e.is_connect() || e.is_timeout() => retry,
+                NodeError::Unavailable { retry_after } => retry_after.unwrap_or(retry),
+                _ => return Err(error),
+            };
+            if waited {
+                debug!(%error, ?wait, "The node is still starting");
+            } else {
+                warn!(%error, ?wait, "Waiting for the node to start");
+                waited = true;
+            }
+            tokio::time::sleep(wait).await;
+        }
     }
 
     pub fn network(&self) -> Network {

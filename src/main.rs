@@ -119,7 +119,7 @@ async fn run(flag: Option<PathBuf>) -> Result<(), AppError> {
         .timeout(Duration::from_secs(30))
         .build()
         .expect("Failed to build HTTP client");
-    let node = NodeClient::connect(http_client, &config.node_url).await?;
+    let node = NodeClient::connect(http_client, &config.node_url, config.follower.interval).await?;
     let keys = config.tracked_keys(node.network())?;
     let policy = config.key_policy(node.network(), &keys)?;
     info!(%policy, "Key policy");

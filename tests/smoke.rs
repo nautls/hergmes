@@ -83,7 +83,7 @@ impl Relay {
             .timeout(Duration::from_secs(60))
             .build()
             .unwrap();
-        let node = NodeClient::connect(http.clone(), &url)
+        let node = NodeClient::connect(http.clone(), &url, Duration::from_secs(1))
             .await
             .expect("the node answers");
         let (engine, _) = runtime::spawn(Engine::new(Default::default()));

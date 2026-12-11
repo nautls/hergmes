@@ -555,7 +555,7 @@ mod source {
     }
 
     #[tokio::test]
-    async fn connect_reads_the_network() {
+    async fn connect_once_reads_the_network() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/info"))
@@ -563,14 +563,14 @@ mod source {
             .expect(1)
             .mount(&server)
             .await;
-        let client = NodeClient::connect(reqwest::Client::new(), &server.uri())
+        let client = NodeClient::connect_once(reqwest::Client::new(), &server.uri())
             .await
             .unwrap();
         assert_eq!(client.network(), Network::Mainnet);
     }
 
     #[tokio::test]
-    async fn connect_rejects_an_unknown_network() {
+    async fn connect_once_rejects_an_unknown_network() {
         let mut info: Value = load("info");
         info["network"] = "devnet".into();
         let server = MockServer::start().await;
@@ -578,8 +578,73 @@ mod source {
             .respond_with(json(200, info))
             .mount(&server)
             .await;
-        let result = NodeClient::connect(reqwest::Client::new(), &server.uri()).await;
+        let result = NodeClient::connect_once(reqwest::Client::new(), &server.uri()).await;
         assert!(matches!(result, Err(NodeError::UnknownNetwork(_))));
+    }
+
+    #[tokio::test]
+    async fn connect_waits_out_a_503() {
+        let server = MockServer::start().await;
+        Mock::given(path("/info"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/info"))
+            .respond_with(recorded("info"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let retry = Duration::from_millis(10);
+        let client = NodeClient::connect(reqwest::Client::new(), &server.uri(), retry)
+            .await
+            .unwrap();
+        assert_eq!(client.network(), Network::Mainnet);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn connect_waits_for_the_port_to_open() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("http://{addr}");
+        let retry = Duration::from_millis(300);
+        let opening = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listener = std::net::TcpListener::bind(addr).unwrap();
+            let server = MockServer::builder().listener(listener).start().await;
+            Mock::given(path("/info"))
+                .respond_with(recorded("info"))
+                .mount(&server)
+                .await;
+            server
+        };
+        let (client, server) =
+            tokio::join!(NodeClient::connect(reqwest::Client::new(), &url, retry), opening);
+        assert_eq!(client.unwrap().network(), Network::Mainnet);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_gives_up_on_what_waiting_cannot_fix() {
+        let mut info: Value = load("info");
+        info["network"] = "devnet".into();
+        for (name, reply) in [("an unknown network", json(200, info)), ("a 404", not_found())] {
+            let server = MockServer::start().await;
+            Mock::given(path("/info"))
+                .respond_with(reply)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let retry = Duration::from_millis(10);
+            let uri = server.uri();
+            let connecting = NodeClient::connect(reqwest::Client::new(), &uri, retry);
+            let result = tokio::time::timeout(Duration::from_secs(5), connecting).await;
+            assert!(matches!(result, Ok(Err(_))), "waited out {name}");
+        }
     }
 
     #[tokio::test]
